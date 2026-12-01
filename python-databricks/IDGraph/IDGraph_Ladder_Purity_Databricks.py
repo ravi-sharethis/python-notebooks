@@ -518,6 +518,151 @@ class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_
 
 # COMMAND ----------
 
+# MAGIC %md ## 6. Trade-off on fixed denominators: people assembled, pairwise precision / recall
+# MAGIC Every version holds the same nodes and labels (only links change), so these measures
+# MAGIC compare V1..V5 and score cut-offs on one base. Per split:
+# MAGIC - **Population:** Affinity persons with 2+ labelled nodes, all of whose components in
+# MAGIC   today's graph are in the sample (the others can never be assembled; their count is reported).
+# MAGIC - **Assembled:** all the person's labelled nodes in one multi-node component holding no
+# MAGIC   other Affinity person. **Merged:** a labelled node of theirs shares a multi-node
+# MAGIC   component with another Affinity person. **Split:** neither (spread over 2+ components or
+# MAGIC   singletons). The three sum to 100%. **Unlinked** (part of split): every labelled node a singleton.
+# MAGIC - **Pairwise**, over all labelled nodes in the sample (evaluation counts only; nothing is
+# MAGIC   scored from these pairs): recall = same-person pairs in one multi-node component / all
+# MAGIC   same-person pairs (fixed across versions); precision = same-person pairs / all labelled
+# MAGIC   pairs sharing a multi-node component; f1.
+# MAGIC - **Cut-offs:** keep a version's multi-node components with p_pure >= the cut, dissolve the
+# MAGIC   rest into singletons. A whole version = keep everything.
+
+# COMMAND ----------
+
+_PC_SCHEMA = T.StructType(
+    [T.StructField("version", T.IntegerType()), T.StructField("vcomp", T.StringType()), T.StructField("size", T.LongType())]
+    + [T.StructField(f"afs_counts_{s}", T.MapType(T.StringType(), T.LongType())) for s in SPLITS]
+)
+
+
+def _person_comps(pdf):
+    # Same components and ids as the scorer (root = smallest node id), singletons included;
+    # emits only components with a labelled node: per split, labelled nodes per Affinity person.
+    comp = str(pdf["component"].iloc[0])
+    is_node = pdf["level"] == 0
+    nodes_ = list(pdf.loc[is_node, "node_a"])
+    afs = {s: dict(zip(pdf.loc[is_node, "node_a"], pdf.loc[is_node, f"afs_{s}"])) for s in SPLITS}
+    e = pdf[~is_node].sort_values("level")
+    elist = list(zip(e["node_a"], e["node_b"], e["level"]))
+    parent = {n: n for n in nodes_}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    out, i = [], 0
+    for v in VERSIONS:
+        while i < len(elist) and elist[i][2] <= v:
+            a, b, _ = elist[i]
+            if a in parent and b in parent:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+            i += 1
+        groups = {}
+        for n in nodes_:
+            groups.setdefault(find(n), []).append(n)
+        for root, members in groups.items():
+            counts = {}
+            for s in SPLITS:
+                c = {}
+                for n in members:
+                    if isinstance(afs[s][n], str):
+                        c[afs[s][n]] = c.get(afs[s][n], 0) + 1
+                counts[s] = c
+            if any(counts.values()):
+                out.append({"version": v, "vcomp": f"{comp}|{root}", "size": len(members),
+                            **{f"afs_counts_{s}": counts[s] for s in SPLITS}})
+    return pd.DataFrame(out, columns=[f.name for f in _PC_SCHEMA.fields])
+
+
+@stage_dataframe(write_format="parquet")
+def person_comps_fn(eval_df, links_df, spark=None, write_path=None):
+    node_rows = eval_df.select(
+        "component", F.col("node_id").alias("node_a"), F.col("node_id").alias("node_b"),
+        F.lit(0).alias("level"), *[f"afs_{s}" for s in SPLITS],
+    )
+    edge_rows = links_df.select(
+        "component", "node_a", "node_b", "level", *[F.lit(None).cast("string").alias(f"afs_{s}") for s in SPLITS]
+    )
+    return node_rows.unionByName(edge_rows).groupBy("component").applyInPandas(_person_comps, schema=_PC_SCHEMA)
+
+
+@stage_dataframe(write_format="parquet")
+def person_rows_fn(pc_df, scores_df, spark=None, write_path=None):
+    # One row per (version, split, version component, Affinity person): k = the person's labelled
+    # nodes in it, n_afs = Affinity persons in it, bin = its p_pure bin (-1 for singletons).
+    score_bin = F.least(F.floor(F.col("p_pure") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).cast("int")
+    rows = None
+    for s in SPLITS:
+        r = pc_df.select(
+            "version", "vcomp", "size", F.lit(s).alias("split"), F.size(f"afs_counts_{s}").alias("n_afs"),
+            F.explode(f"afs_counts_{s}").alias("afs_id", "k"),
+        )
+        rows = r if rows is None else rows.unionByName(r)
+    bins = scores_df.select("version", "vcomp", score_bin.alias("bin"))
+    return rows.join(bins, on=["version", "vcomp"], how="left").fillna(-1, subset=["bin"])
+
+
+@stage_dataframe(write_format="parquet")
+def person_outcomes_fn(rows_df, person_dfs, spark=None, write_path=None):
+    # Per (version, split, person): a_bin / m_bin / l_bin = the highest cut at which the person is
+    # still assembled / merged / linked (-1 = never). At cut b: assembled if a_bin >= b, etc.
+    multi = F.col("size") >= 2
+    per = rows_df.groupBy("version", "split", "afs_id").agg(
+        F.sum("k").alias("n_labelled"),
+        F.count("*").alias("n_vcomps"),
+        F.max("n_afs").alias("max_afs"),
+        F.max(F.when(multi, F.col("bin"))).alias("l_bin"),
+        F.max(F.when(multi & (F.col("n_afs") >= 2), F.col("bin"))).alias("m_bin"),
+    )
+    assembled = (F.col("n_vcomps") == 1) & (F.col("max_afs") == 1) & F.col("l_bin").isNotNull()
+    inside = None
+    for s, person_df in zip(SPLITS, person_dfs):
+        x = person_df.filter(F.col("version") == 5).select(
+            F.lit(s).alias("split"), F.col("afs_id").cast("string").alias("afs_id"),
+            (F.col("n_base_total") == F.col("n_base_in")).alias("inside"),
+        )
+        inside = x if inside is None else inside.unionByName(x)
+    return (
+        per.withColumn("a_bin", F.when(assembled, F.col("l_bin")).otherwise(F.lit(-1)))
+        .fillna(-1, subset=["l_bin", "m_bin"])
+        .join(inside, on=["split", "afs_id"], how="left")
+        .fillna(False, subset=["inside"])
+        .select("version", "split", "afs_id", "n_labelled", "inside", "a_bin", "m_bin", "l_bin")
+    )
+
+
+@stage_dataframe(write_format="parquet")
+def pair_bins_fn(rows_df, spark=None, write_path=None):
+    # Per (version, split, bin): labelled pairs sharing a multi-node component, and same-person ones.
+    per_comp = rows_df.filter(F.col("size") >= 2).groupBy("version", "split", "vcomp", "bin").agg(
+        F.sum((F.col("k") * (F.col("k") - 1) / 2).cast("long")).alias("n_same"), F.sum("k").alias("n")
+    )
+    return per_comp.groupBy("version", "split", "bin").agg(
+        F.sum("n_same").alias("n_same_pairs"), F.sum((F.col("n") * (F.col("n") - 1) / 2).cast("long")).alias("n_pairs")
+    )
+
+
+person_comps = person_comps_fn(eval_nodes, ladder_links, spark=spark, write_path=f"{PURITY_PATH}/person_comps")
+person_rows = person_rows_fn(person_comps, purity_scores, spark=spark, write_path=f"{PURITY_PATH}/person_rows")
+person_outcomes = person_outcomes_fn(
+    person_rows, [_read(f"{LADDER_PATH}/{s}{_LABEL_SUFFIX}/person_versions_v2") for s in SPLITS],
+    spark=spark, write_path=f"{PURITY_PATH}/person_outcomes",
+)
+pair_bins = pair_bins_fn(person_rows, spark=spark, write_path=f"{PURITY_PATH}/pair_bins")
+
+# COMMAND ----------
+
 # MAGIC %md ## Results
 # MAGIC
 # MAGIC **Glossary**
@@ -538,6 +683,14 @@ class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_
 # MAGIC | `nodes_pct` | nodes in the kept components as % of the sample's nodes (all are in V5's multi-node components) |
 # MAGIC | `pure_<split>` | % of kept components with REFERENCE_LABELLED labelled nodes that hold one Affinity person |
 # MAGIC | `healthy_<split>` | % of the same components that are pure and complete (no Affinity person of theirs has nodes in another component, singletons included) |
+# MAGIC | population (people) | Affinity persons with 2+ labelled nodes, all of whose components in today's graph are in the sample; the same people for every version |
+# MAGIC | `assembled` | % of the population with all labelled nodes in one multi-node component holding no other Affinity person |
+# MAGIC | `merged` | % of the population with a labelled node in a multi-node component that holds another Affinity person |
+# MAGIC | `split` | % of the population neither assembled nor merged (spread over 2+ components or singletons); assembled + merged + split = 100 |
+# MAGIC | `unlinked` | % of the population with every labelled node a singleton (part of split) |
+# MAGIC | `precision` | same-person pairs / all labelled-node pairs sharing a multi-node component |
+# MAGIC | `recall` | same-person pairs sharing a multi-node component / all same-person labelled pairs in the sample (fixed) |
+# MAGIC | `f1` | 2 x precision x recall / (precision + recall) |
 # MAGIC | `keep_pct`, `p_pure_min` | curve: top share of the version's own components kept, and the lowest p_pure kept |
 # MAGIC | `n_links`, `links_pct` | class scale: links of the class in V5 (pairs sharing a key), % of all V5 links |
 # MAGIC | `n_comps`, `comps_pct` (class) | V5 multi-node components holding at least one link of the class, % of all (a component counts under each class it holds) |
@@ -682,6 +835,94 @@ _cs = _cs.sort_values("n_links", ascending=False)[
 ]
 print(f"=== link classes in V5: {int(_cs['n_links'].sum()):,} links, {int(_cs['n_picked'].sum()):,} picked, {_tot_comps:,} components ===")
 print(_cs.round(2).to_string(index=False))
+print()
+
+# Trade-off on fixed denominators (section 6). Rows run from the top score bin down; the last row
+# (cut 0) is the whole version.
+_grid = pd.Index(range(N_SCORE_BINS - 1, -1, -1), name="bin")
+_po = person_outcomes.filter(F.col("n_labelled") >= 2)
+_pop = _po.groupBy("split", "version", "inside").count().toPandas()
+_hists = {
+    c: _po.filter(F.col("inside")).groupBy("version", "split", F.col(c).alias("bin")).count().toPandas()
+    for c in ("a_bin", "m_bin", "l_bin")
+}
+_rec_den = (
+    person_outcomes.groupBy("version", "split")
+    .agg(F.sum((F.col("n_labelled") * (F.col("n_labelled") - 1) / 2).cast("long")).alias("d"))
+    .toPandas()
+)
+_pb = pair_bins.toPandas()
+_REC_DEN = {(v, s): d for v, s, d in _rec_den[["version", "split", "d"]].itertuples(index=False)}
+_N_POP = {(v, s): n for v, s, n in _pop.loc[_pop["inside"], ["version", "split", "count"]].itertuples(index=False)}
+_MEASURES = ["assembled", "merged", "split", "unlinked", "precision", "recall", "f1"]
+
+
+def _desc_cum(df, v, s, val):
+    d = df[(df["version"] == v) & ((df["split"] == s) if s is not None else True)]
+    return d.groupby("bin")[val].sum().reindex(_grid, fill_value=0).cumsum()
+
+
+def _tradeoff(v, s):
+    t = pd.DataFrame(index=_grid)
+    comps = _desc_cum(_cb, v, None, "n_comps")
+    t["keep_pct"] = 100 * comps / comps.iloc[-1]
+    t["p_pure_min"] = t.index / N_SCORE_BINS
+    t["comps_pct"] = 100 * comps / _tot_comps
+    t["nodes_pct"] = 100 * _desc_cum(_cb, v, None, "n_nodes") / _tot_nodes
+    n_pop = _N_POP[(v, s)]
+    for k, c in (("assembled", "a_bin"), ("merged", "m_bin"), ("linked", "l_bin")):
+        t[k] = 100 * _desc_cum(_hists[c], v, s, "count") / n_pop
+    t["split"] = 100 - t["assembled"] - t["merged"]
+    t["unlinked"] = 100 - t["linked"]
+    same, pairs = _desc_cum(_pb, v, s, "n_same_pairs"), _desc_cum(_pb, v, s, "n_pairs")
+    t["precision"] = 100 * same / pairs.where(pairs > 0)
+    t["recall"] = 100 * same / _REC_DEN[(v, s)]
+    t["f1"] = 2 * t["precision"] * t["recall"] / (t["precision"] + t["recall"])
+    return t.drop(columns="linked").reset_index(drop=True)
+
+
+_trade = {(v, s): _tradeoff(v, s) for v in VERSIONS for s in SPLITS}
+
+_pop_t = _pop[_pop["version"] == 5].pivot(index="split", columns="inside", values="count").fillna(0).astype(int)
+_pop_t.columns = ["excluded (a component outside the sample)" if not c else "population" for c in _pop_t.columns]
+print("=== people: Affinity persons with 2+ labelled nodes in the sample ===")
+print(_pop_t.to_string())
+_den = _rec_den.pivot(index="version", columns="split", values="d")
+if (_den.nunique() > 1).any():
+    print("WARNING: same-person pair totals differ across versions (they should not):")
+    print(_den.to_string())
+print()
+
+_whole = pd.DataFrame(
+    [{"version": v, "split": s, **_trade[(v, s)].iloc[-1][["comps_pct", "nodes_pct"] + _MEASURES].to_dict()}
+     for s in SPLITS for v in VERSIONS]
+)
+print("=== whole versions: scale and people / pairwise quality, same denominators for V1..V5 (%) ===")
+print(_whole.round(1).to_string(index=False))
+print()
+
+for _v in CURVE_VERSIONS:
+    for _s in SPLITS:
+        _t = _trade[(_v, _s)]
+        _steps = pd.DataFrame([_t[_t["keep_pct"] >= k].iloc[0] for k in range(CURVE_STEP_PCT, 101, CURVE_STEP_PCT)])
+        print(f"=== [{_s}] V{_v} ranked by p_pure, rest dissolved into singletons: people and pairs (%) ===")
+        print(_round1(_steps[["keep_pct", "p_pure_min", "comps_pct", "nodes_pct"] + _MEASURES]).to_string(index=False))
+        print()
+
+if 5 in CURVE_VERSIONS:
+    _rows = []
+    for _s in SPLITS:
+        for _v in [v for v in VERSIONS if v < 5]:
+            _vk = _trade[(_v, _s)].iloc[-1]
+            _top = _trade[(5, _s)]
+            _at = _top[_top["nodes_pct"] >= _vk["nodes_pct"]].iloc[0]
+            _row = {"split": _s, "version": f"V{_v}", "nodes_pct_Vk": _vk["nodes_pct"], "nodes_pct_V5_top": _at["nodes_pct"]}
+            for _m in ("assembled", "merged", "split", "precision", "recall"):
+                _row[f"{_m}_Vk"], _row[f"{_m}_V5_top"] = _vk[_m], _at[_m]
+            _rows.append(_row)
+    _match_people = pd.DataFrame(_rows)
+    print("=== V_k vs the top of V5 (by p_pure) at the same node coverage: people and pairs (%) ===")
+    print(_match_people.round(1).to_string(index=False))
 
 # COMMAND ----------
 
@@ -702,3 +943,8 @@ for _v, _c in _curves.items():
     print(_c.to_csv(index=False))
 print("# link classes in V5")
 print(_cs.to_csv(index=False))
+print("# whole versions: people and pairwise (%)")
+print(_whole.to_csv(index=False))
+if 5 in CURVE_VERSIONS:
+    print("# V_k vs top of V5 at the same node coverage: people and pairwise (%)")
+    print(_match_people.to_csv(index=False))
