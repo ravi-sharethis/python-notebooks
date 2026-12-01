@@ -472,7 +472,13 @@ def component_incomplete_fn(vc_df, person_dfs, spark=None, write_path=None):
 
 
 @stage_dataframe(write_format="parquet")
-def coverage_bins_fn(scores_df, inc_df, spark=None, write_path=None):
+def purity_health_fn(scores_df, inc_df, spark=None, write_path=None):
+    # purity_scores + incomplete_<split> (0 for components without a single-person label).
+    return scores_df.join(inc_df, on=["version", "vcomp"], how="left").fillna(0, subset=[f"incomplete_{s}" for s in SPLITS])
+
+
+@stage_dataframe(write_format="parquet")
+def coverage_bins_fn(scores_df, spark=None, write_path=None):
     score_bin = F.least(F.floor(F.col("p_pure") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).cast("int")
     aggs = [F.count("*").alias("n_comps"), F.sum("size").alias("n_nodes")]
     for s in SPLITS:
@@ -483,12 +489,7 @@ def coverage_bins_fn(scores_df, inc_df, spark=None, write_path=None):
             F.sum(pure.cast("long")).alias(f"n_pure_{s}"),
             F.sum((pure & (F.col(f"incomplete_{s}") == 0)).cast("long")).alias(f"n_healthy_{s}"),
         ]
-    return (
-        scores_df.join(inc_df, on=["version", "vcomp"], how="left")
-        .fillna(0, subset=[f"incomplete_{s}" for s in SPLITS])
-        .groupBy("version", score_bin.alias("bin"))
-        .agg(*aggs)
-    )
+    return scores_df.groupBy("version", score_bin.alias("bin")).agg(*aggs)
 
 
 @stage_dataframe(write_format="parquet")
@@ -511,9 +512,8 @@ component_incomplete = component_incomplete_fn(
     [_read(f"{LADDER_PATH}/{s}{_LABEL_SUFFIX}/person_versions_v2") for s in SPLITS],
     spark=spark, write_path=f"{PURITY_PATH}/component_incomplete",
 )
-coverage_bins = coverage_bins_fn(
-    purity_scores, component_incomplete, spark=spark, write_path=f"{PURITY_PATH}/coverage_bins_v2"
-)
+purity_health = purity_health_fn(purity_scores, component_incomplete, spark=spark, write_path=f"{PURITY_PATH}/purity_health")
+coverage_bins = coverage_bins_fn(purity_health, spark=spark, write_path=f"{PURITY_PATH}/coverage_bins_v2")
 class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_path=f"{PURITY_PATH}/class_scale")
 
 # COMMAND ----------
@@ -531,7 +531,7 @@ class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_
 # MAGIC | `p_raw` | 1 / (1 + e^-nb_sum), nb_sum = logit(size prior) + evidence of the n - 1 picked links and every node |
 # MAGIC | `p_best`, `p_worst` | from logit(size prior) + the strongest single token / the weakest picked link |
 # MAGIC | `p_pure` | calibrated P(pure) from (nb_sum, log2 size) |
-# MAGIC | `auc` | holdout AUC on components with REFERENCE_LABELLED labelled nodes (0.5 = chance) |
+# MAGIC | `auc` | holdout AUC on components with REFERENCE_LABELLED labelled nodes (0.5 = chance); the second table scores the same components against healthy instead of pure |
 # MAGIC | `predicted`, `actual` | mean p_pure vs actual share pure, holdout, per 10% band |
 # MAGIC | band rows | share of ALL multi-node components of the version whose p_pure falls in the band (PURITY_BAND_WIDTH wide, 0 to 1) |
 # MAGIC | `comps_pct` | kept multi-node components as % of V5's multi-node components |
@@ -558,8 +558,10 @@ for _kind in ("link", "node"):
     print()
 
 
-def _hist(df, p_col, split, by):
+def _hist(df, p_col, split, by, target="pure"):
     rows = _reference(df, split)
+    if target == "healthy":
+        rows = rows.withColumn("label", ((F.col("label") == 1) & (F.col(f"incomplete_{split}") == 0)).cast("double"))
     return (
         rows.groupBy(*by, F.least(F.floor(F.col(p_col) * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).alias("bin"))
         .agg(F.count("*").alias("n"), F.sum("label").alias("n_pos"), F.sum(p_col).alias("sum_p"))
@@ -578,6 +580,17 @@ _aucs = pd.DataFrame(_rows).pivot(index="version", columns="score", values="auc"
 _aucs["n"] = [int(_n_ref.sum()) if v == "all" else int(_n_ref.get(v, 0)) for v in _aucs.index]
 print(f"=== holdout AUC (holdout components with {REFERENCE_LABELLED} labelled nodes) ===")
 print(_aucs[["n", "p_pure", "p_raw", "p_best", "p_worst"]].round(4).to_string())
+print()
+_rows = []
+for _p in ("p_pure", "p_raw", "p_best", "p_worst"):
+    _h = _hist(purity_health, _p, "holdout", ["version"], target="healthy")
+    _rows.append({"score": _p, "version": "all", "auc": _auc(_h.groupby("bin", as_index=False)[["n", "n_pos"]].sum())})
+    for _v, _g in _h.groupby("version"):
+        _rows.append({"score": _p, "version": _v, "auc": _auc(_g)})
+_aucs_h = pd.DataFrame(_rows).pivot(index="version", columns="score", values="auc")
+_aucs_h["n"] = _aucs["n"]
+print("=== holdout AUC for HEALTHY (pure and complete; same components) ===")
+print(_aucs_h[["n", "p_pure", "p_raw", "p_best", "p_worst"]].round(4).to_string())
 print()
 _h = _hist(purity_scores, "p_pure", "holdout", [])
 _cal = _h.assign(band=_h["bin"] * 10 // N_SCORE_BINS).groupby("band")[["n", "n_pos", "sum_p"]].sum()
