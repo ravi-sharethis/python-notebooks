@@ -442,6 +442,11 @@ purity_scores = purity_scores_fn(component_scores, spark=spark, write_path=f"{PU
 # MAGIC V1..V4 are the points to beat: is the top of V5 purer / healthier than V_k at the
 # MAGIC same coverage?
 # MAGIC
+# MAGIC **Components judged by Affinity (the main table):** every version's multi-node components with
+# MAGIC 2+ labelled nodes, as pure (one Affinity person), over-merged (2+ Affinity persons) or healthy
+# MAGIC (pure and complete), all as % of V5's multi-node components, so V1..V5 and the curves share one
+# MAGIC denominator. The rest are "can't tell" (fewer than 2 labelled nodes). Also by labelled-node bucket.
+# MAGIC
 # MAGIC **Link-class scale:** per link class (`<sources> <type pair>`) in V5: links (pairs
 # MAGIC sharing a key), V5 components holding at least one, and links the purity model picks
 # MAGIC (n - 1 per component), each as % of the V5 total.
@@ -492,6 +497,30 @@ def coverage_bins_fn(scores_df, spark=None, write_path=None):
     return scores_df.groupBy("version", score_bin.alias("bin")).agg(*aggs)
 
 
+# Labelled-node buckets for the judged-components table: (name, min, max); None = no upper bound.
+LABELLED_BUCKETS = [("2", 2, 2), ("3to4", 3, 4), ("5plus", 5, None)]
+_LB_NAME = {"2": "2", "3to4": "3-4", "5plus": "5+"}
+
+
+@stage_dataframe(write_format="parquet")
+def judged_bins_fn(scores_df, spark=None, write_path=None):
+    # Per (version, score bin), per split and labelled-node bucket: components with 2+ labelled nodes that
+    # are pure (one Affinity person), over-merged (2+), and healthy (pure and complete).
+    score_bin = F.least(F.floor(F.col("p_pure") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).cast("int")
+    aggs = []
+    for s in SPLITS:
+        n = F.col(f"n_single_{s}")
+        for b, lo, hi in LABELLED_BUCKETS:
+            in_b = (n >= lo) if hi is None else n.between(lo, hi)
+            pure = in_b & (F.col(f"n_afs_{s}") == 1)
+            aggs += [
+                F.sum(pure.cast("long")).alias(f"n_pure_{s}_{b}"),
+                F.sum((in_b & (F.col(f"n_afs_{s}") >= 2)).cast("long")).alias(f"n_over_{s}_{b}"),
+                F.sum((pure & (F.col(f"incomplete_{s}") == 0)).cast("long")).alias(f"n_healthy_{s}_{b}"),
+            ]
+    return scores_df.groupBy("version", score_bin.alias("bin")).agg(*aggs)
+
+
 @stage_dataframe(write_format="parquet")
 def class_scale_fn(links_df, scores_df, spark=None, write_path=None):
     links = links_df.groupBy("cls").agg(
@@ -514,6 +543,7 @@ component_incomplete = component_incomplete_fn(
 )
 purity_health = purity_health_fn(purity_scores, component_incomplete, spark=spark, write_path=f"{PURITY_PATH}/purity_health")
 coverage_bins = coverage_bins_fn(purity_health, spark=spark, write_path=f"{PURITY_PATH}/coverage_bins_v2")
+judged_bins = judged_bins_fn(purity_health, spark=spark, write_path=f"{PURITY_PATH}/judged_bins")
 class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_path=f"{PURITY_PATH}/class_scale")
 
 # COMMAND ----------
@@ -677,12 +707,20 @@ pair_bins = pair_bins_fn(person_rows, spark=spark, write_path=f"{PURITY_PATH}/pa
 # MAGIC | `p_best`, `p_worst` | from logit(size prior) + the strongest single token / the weakest picked link |
 # MAGIC | `p_pure` | calibrated P(pure) from (nb_sum, log2 size) |
 # MAGIC | `auc` | holdout AUC on components with REFERENCE_LABELLED labelled nodes (0.5 = chance); the second table scores the same components against healthy instead of pure |
+# MAGIC | `pure_2+`, `healthy_3-4`, ... (AUC table) | holdout AUC of p_pure on components with that many labelled nodes (2+ = all judged), against pure or healthy; `n_*` = components |
 # MAGIC | `predicted`, `actual` | mean p_pure vs actual share pure, holdout, per 10% band |
 # MAGIC | band rows | share of ALL multi-node components of the version whose p_pure falls in the band (PURITY_BAND_WIDTH wide, 0 to 1) |
 # MAGIC | `comps_pct` | kept multi-node components as % of V5's multi-node components |
 # MAGIC | `nodes_pct` | nodes in the kept components as % of the sample's nodes (all are in V5's multi-node components) |
 # MAGIC | `pure_<split>` | % of kept components with REFERENCE_LABELLED labelled nodes that hold one Affinity person |
 # MAGIC | `healthy_<split>` | % of the same components that are pure and complete (no Affinity person of theirs has nodes in another component, singletons included) |
+# MAGIC | `pure` (judged table) | components with 2+ labelled nodes holding one Affinity person, as % of V5's multi-node components |
+# MAGIC | `over_merged` | components with 2+ labelled nodes holding 2+ Affinity persons, as % of V5's multi-node components |
+# MAGIC | `healthy` (judged table) | pure and complete (no Affinity person of theirs has nodes in another component), as % of V5's multi-node components |
+# MAGIC | `cant_tell` | the version's (or kept) multi-node components with fewer than 2 labelled nodes, as % of V5's |
+# MAGIC | `over_share` | over-merged / (pure + over-merged): share of judged components that are over-merged |
+# MAGIC | `healthy_share` | healthy / (pure + over-merged): share of judged components that are healthy |
+# MAGIC | `over_per_pure` | change vs the previous version: over-merged components added per pure component added |
 # MAGIC | population (people) | Affinity persons with 2+ labelled nodes, all of whose components in today's graph are in the sample; the same people for every version |
 # MAGIC | `assembled` | % of the population with all labelled nodes in one multi-node component holding no other Affinity person |
 # MAGIC | `merged` | % of the population with a labelled node in a multi-node component that holds another Affinity person |
@@ -744,6 +782,35 @@ _aucs_h = pd.DataFrame(_rows).pivot(index="version", columns="score", values="au
 _aucs_h["n"] = _aucs["n"]
 print("=== holdout AUC for HEALTHY (pure and complete; same components) ===")
 print(_aucs_h[["n", "p_pure", "p_raw", "p_best", "p_worst"]].round(4).to_string())
+print()
+
+
+def _judged_hist(df, split, lo, hi, target):
+    # Holdout components with lo..hi labelled nodes (hi None = no bound); label = pure or healthy.
+    n = F.col(f"n_single_{split}")
+    pure = F.col(f"n_afs_{split}") == 1
+    label = pure if target == "pure" else pure & (F.col(f"incomplete_{split}") == 0)
+    return (
+        df.filter((n >= lo) if hi is None else n.between(lo, hi))
+        .groupBy("version", F.least(F.floor(F.col("p_pure") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).alias("bin"))
+        .agg(F.count("*").alias("n"), F.sum(label.cast("long")).alias("n_pos"))
+        .toPandas()
+    )
+
+
+# AUC of p_pure on the components the judged table counts: 2+ labelled nodes, and by labelled-node bucket.
+_cols = {}
+for _b, _lo, _hi in [("2+", 2, None)] + [(_LB_NAME[b], lo, hi) for b, lo, hi in LABELLED_BUCKETS]:
+    for _t in ("pure", "healthy"):
+        _h = _judged_hist(purity_health, "holdout", _lo, _hi, _t)
+        _all = _h.groupby("bin", as_index=False)[["n", "n_pos"]].sum()
+        if _t == "pure":
+            _cols[f"n_{_b}"] = {**_h.groupby("version")["n"].sum().to_dict(), "all": _all["n"].sum()}
+        _cols[f"{_t}_{_b}"] = {**{v: _auc(g) for v, g in _h.groupby("version")}, "all": _auc(_all)}
+_aucs_j = pd.DataFrame(_cols).reindex(VERSIONS + ["all"])
+_aucs_j.index.name = "version"
+print("=== holdout AUC of p_pure on components with 2+ labelled nodes (and by labelled nodes 2 / 3-4 / 5+): pure, healthy ===")
+print(_aucs_j.round(4).to_string())
 print()
 _h = _hist(purity_scores, "p_pure", "holdout", [])
 _cal = _h.assign(band=_h["bin"] * 10 // N_SCORE_BINS).groupby("band")[["n", "n_pos", "sum_p"]].sum()
@@ -924,6 +991,110 @@ if 5 in CURVE_VERSIONS:
     print("=== V_k vs the top of V5 (by p_pure) at the same node coverage: people and pairs (%) ===")
     print(_match_people.round(1).to_string(index=False))
 
+# Components judged by Affinity, all as % of V5's multi-node components (the fixed denominator).
+_jb = judged_bins.toPandas()
+_LB = [b for b, _, _ in LABELLED_BUCKETS]
+
+
+def _comp_curve(v, s, buckets=_LB):
+    t = pd.DataFrame(index=_grid)
+    comps = _desc_cum(_cb, v, None, "n_comps")
+    t["keep_pct"] = 100 * comps / comps.iloc[-1]
+    t["p_pure_min"] = t.index / N_SCORE_BINS
+    t["comps_pct"] = 100 * comps / _tot_comps
+    t["nodes_pct"] = 100 * _desc_cum(_cb, v, None, "n_nodes") / _tot_nodes
+    for k in ("pure", "over", "healthy"):
+        t[f"n_{k}"] = sum(_desc_cum(_jb, v, None, f"n_{k}_{s}_{b}") for b in buckets)
+    t["pure"] = 100 * t["n_pure"] / _tot_comps
+    t["over_merged"] = 100 * t["n_over"] / _tot_comps
+    t["healthy"] = 100 * t["n_healthy"] / _tot_comps
+    t["cant_tell"] = t["comps_pct"] - t["pure"] - t["over_merged"]
+    judged = t["n_pure"] + t["n_over"]
+    t["over_share"] = 100 * t["n_over"] / judged.where(judged > 0)
+    t["healthy_share"] = 100 * t["n_healthy"] / judged.where(judged > 0)
+    return t.reset_index(drop=True)
+
+
+_COMP_COLS = ["comps_pct", "nodes_pct", "pure", "over_merged", "healthy", "cant_tell", "over_share", "healthy_share"]
+_ccurve = {(v, s): _comp_curve(v, s) for v in VERSIONS for s in SPLITS}
+
+_rows = []
+for _s in SPLITS:
+    _prev = None
+    for _v in VERSIONS:
+        _w = _ccurve[(_v, _s)].iloc[-1]
+        _row = {"labels": _s, "version": f"V{_v}", **_w[_COMP_COLS].to_dict(), "n_pure": _w["n_pure"], "n_over": _w["n_over"]}
+        if _prev is not None:
+            _dp, _do = _w["n_pure"] - _prev["n_pure"], _w["n_over"] - _prev["n_over"]
+            _row["over_per_pure"] = _do / _dp if _dp > 0 else float("nan")
+        _rows.append(_row)
+        _prev = _w
+_comp_whole = pd.DataFrame(_rows)
+print(f"=== COMPONENTS: whole versions, % of V5's {_tot_comps:,} multi-node components (2+ labelled nodes judged) ===")
+print(_comp_whole.round({c: 2 for c in _COMP_COLS + ["over_per_pure"]}).astype({"n_pure": int, "n_over": int}).to_string(index=False))
+print()
+
+_rows = []
+for _s in SPLITS:
+    for _v in VERSIONS:
+        _row = {"labels": _s, "version": f"V{_v}"}
+        for _b in _LB:
+            _t = _comp_curve(_v, _s, [_b])
+            _w = _t.iloc[-1]
+            _row[f"pure_{_LB_NAME[_b]}"], _row[f"over_{_LB_NAME[_b]}"] = _w["pure"], _w["over_merged"]
+            _row[f"over_share_{_LB_NAME[_b]}"] = _w["over_share"]
+        _rows.append(_row)
+_comp_bucket = pd.DataFrame(_rows)
+print("=== COMPONENTS by labelled nodes (2 / 3-4 / 5+): pure and over-merged as % of V5's components, over_share % ===")
+print(_comp_bucket.round(2).to_string(index=False))
+print()
+
+for _v in CURVE_VERSIONS:
+    for _s in SPLITS:
+        _t = _ccurve[(_v, _s)]
+        _steps = pd.DataFrame([_t[_t["keep_pct"] >= k].iloc[0] for k in range(CURVE_STEP_PCT, 101, CURVE_STEP_PCT)])
+        print(f"=== COMPONENTS [{_s}] V{_v} ranked by p_pure, rest dissolved: % of V5's components ===")
+        print(_steps[["keep_pct", "p_pure_min"] + _COMP_COLS].round(2).to_string(index=False))
+        print()
+
+if 5 in CURVE_VERSIONS:
+    _rows = []
+    for _s in SPLITS:
+        _top = _ccurve[(5, _s)]
+        for _v in [v for v in VERSIONS if v < 5]:
+            _vk = _ccurve[(_v, _s)].iloc[-1]
+            for _on in ("comps_pct", "nodes_pct"):
+                _hit = _top[_top[_on] >= _vk[_on]]
+                _at = _hit.iloc[0] if len(_hit) else _top.iloc[-1]  # V_k can exceed V5 in components (splits)
+                _row = {"labels": _s, "version": f"V{_v}", "matched_on": _on, "Vk": _vk[_on], "V5_top": _at[_on]}
+                for _m in ("pure", "over_merged", "healthy", "over_share"):
+                    _row[f"{_m}_Vk"], _row[f"{_m}_V5_top"] = _vk[_m], _at[_m]
+                _rows.append(_row)
+    _comp_match = pd.DataFrame(_rows)
+    print("=== COMPONENTS: V_k vs the top of V5 (by p_pure) at the same coverage, % of V5's components ===")
+    print(_comp_match.round(2).to_string(index=False))
+    print()
+
+    # Same quality, more scale? The largest top of V5 whose share of judged components that are over-merged
+    # (or healthy) is at least as good as V_k's.
+    _rows = []
+    for _s in SPLITS:
+        _top = _ccurve[(5, _s)]
+        for _v in [v for v in VERSIONS if v < 5]:
+            _vk = _ccurve[(_v, _s)].iloc[-1]
+            for _q, _ok in (("over_share", _top["over_share"] <= _vk["over_share"]),
+                            ("healthy_share", _top["healthy_share"] >= _vk["healthy_share"])):
+                _hit = _top[_ok.fillna(False)]
+                _at = _hit.loc[_hit["comps_pct"].idxmax()] if len(_hit) else None
+                _row = {"labels": _s, "version": f"V{_v}", "quality": _q, "quality_Vk": _vk[_q],
+                        "quality_V5_top": _at[_q] if _at is not None else float("nan")}
+                for _m in ("comps_pct", "nodes_pct", "pure", "healthy"):
+                    _row[f"{_m}_Vk"], _row[f"{_m}_V5_top"] = _vk[_m], (_at[_m] if _at is not None else float("nan"))
+                _rows.append(_row)
+    _comp_scale = pd.DataFrame(_rows)
+    print("=== COMPONENTS: largest top of V5 at least as clean as V_k (over_share <= / healthy_share >=): scale, % of V5's components ===")
+    print(_comp_scale.round(2).to_string(index=False))
+
 # COMMAND ----------
 
 # MAGIC %md ## Full tables as CSV (paste back to save locally)
@@ -943,6 +1114,17 @@ for _v, _c in _curves.items():
     print(_c.to_csv(index=False))
 print("# link classes in V5")
 print(_cs.to_csv(index=False))
+print("# holdout AUC of p_pure, components with 2+ labelled nodes and by bucket")
+print(_aucs_j.to_csv())
+print("# COMPONENTS: whole versions, % of V5's multi-node components")
+print(_comp_whole.to_csv(index=False))
+print("# COMPONENTS by labelled nodes, % of V5's multi-node components")
+print(_comp_bucket.to_csv(index=False))
+if 5 in CURVE_VERSIONS:
+    print("# COMPONENTS: V_k vs top of V5 at the same coverage")
+    print(_comp_match.to_csv(index=False))
+    print("# COMPONENTS: largest top of V5 at least as clean as V_k")
+    print(_comp_scale.to_csv(index=False))
 print("# whole versions: people and pairwise (%)")
 print(_whole.to_csv(index=False))
 if 5 in CURVE_VERSIONS:
