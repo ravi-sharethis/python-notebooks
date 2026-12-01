@@ -1027,3 +1027,32 @@ from 2 sources = one link. Scores p_raw, p_pure (size-calibrated), p_best, p_wor
 - Split V5 into TTD / ID5_UID / ST steps (later).
 - Possibly rebuild the ladder on component-level link scores.
 - Person vs household question for "over-merged" (unresolved).
+
+## 16. Quality vs scale on fixed denominators (2026-12-01)
+
+Purity notebook sections 5-6 (commits 4ef3fd9, 35d7d25, fdb6a53, 91bbe1b). Numbers: last section of
+`results/idgraph5_component_quality_sample15_2026-11-09.md`.
+- **Definitions.**
+  - Pure = component with exactly 2 labelled nodes, one Affinity person.
+  - Healthy = pure and complete: no person in it has nodes elsewhere.
+  - Both count components, so the denominator changes by version.
+  - For the trade-off we fixed the denominator: 154,630 tune / 66,112 holdout Affinity persons with 2+ labelled nodes, all components in the sample.
+  - Per person: assembled (one component, no one else), merged (shares a component), split (neither).
+  - Pairwise precision / recall over labelled nodes, evaluation only.
+- **Result (tune).**
+
+  | | V2 | V4 | V5 |
+  |---|---|---|---|
+  | assembled | 62.5 | 68.2 | 65.9 |
+  | merged | 16.0 | 23.7 | 28.2 |
+  | split | 21.5 | 8.1 | 6.0 |
+  | F1 | 60.3 | 63.8 | 59.7 |
+
+  - Holdout is higher but has the same order.
+  - V4 beats V5 on every people measure except split. V2 vs V4 = over-merging vs splitting.
+  - V1 links almost no one: 0.1% assembled.
+  - Per component, V2 is still best (healthy 18.5 vs 15.2 for V4).
+- **Score filter rejected.** Top of V5 by p_pure at V2's coverage: purer components, but 4.8% of people assembled vs 62.5% for V2. Dissolving components splits people.
+  - p_pure is a flag, not a filter: AUC 0.64 for pure, 0.56 for healthy.
+- **Caveat.** The population needs every component in the 15% sample, which understates split.
+- **Next.** Choose V2 or V4: what costs more, merging two people or splitting one? Then split V5 into TTD / ID5_UID / ST steps, and reattach for whichever version is chosen.

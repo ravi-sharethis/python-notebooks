@@ -894,7 +894,7 @@ if (_den.nunique() > 1).any():
 print()
 
 _whole = pd.DataFrame(
-    [{"version": v, "split": s, **_trade[(v, s)].iloc[-1][["comps_pct", "nodes_pct"] + _MEASURES].to_dict()}
+    [{"version": v, "labels": s, **_trade[(v, s)].iloc[-1][["comps_pct", "nodes_pct"] + _MEASURES].to_dict()}
      for s in SPLITS for v in VERSIONS]
 )
 print("=== whole versions: scale and people / pairwise quality, same denominators for V1..V5 (%) ===")

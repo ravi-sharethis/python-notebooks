@@ -252,3 +252,65 @@ All AUC 0.638 (p_raw 0.623, p_best 0.635, p_worst 0.634); n = 708K holdout comps
 No component above 0.70 (= size-2 prior); scores ~ size prior + small token shifts. Holdout
 calibration ~0.15 below actual in every band (tune vs holdout split effect). Ordering matches
 measured purity (V1 > V2 ~ V3 > V4 ~ V5). Lift fallback: 163/513 link cells, 53/198 node cells.
+
+---
+# Healthy, purity vs coverage, and people on fixed denominators (runs 2026-12-01, commits 4ef3fd9..91bbe1b)
+Purity notebook sections 5 and 6 (`IDGraph_Ladder_Purity_Databricks.py`), 15% sample.
+
+**Definitions**
+- **Pure**: a component with exactly 2 labelled nodes that belong to one Affinity person. Ignores completeness.
+- **Healthy**: pure and complete: no Affinity person in it has nodes in another component (singletons included).
+- Pure and healthy are per component, so their denominator (components with 2 labelled nodes) changes by version.
+- **People (fixed denominator)**: Affinity persons with 2+ labelled nodes whose today-components all lie in the sample:
+  tune 154,630, holdout 66,112 (450,521 / 193,984 excluded). Same people for V1..V5.
+  - **Assembled**: all their labelled nodes in one multi-node component holding no other person.
+  - **Merged**: a node of theirs shares a multi-node component with another person.
+  - **Split**: neither (includes **unlinked**: every labelled node a singleton).
+- **Precision / recall / F1** (pairwise, labelled nodes): precision = same-person pairs / all labelled pairs in multi-node
+  components; recall = same-person pairs together / all same-person pairs in the sample (same total for every version, checked).
+
+## Whole versions: component purity (2 labelled nodes; tune / holdout)
+| version | comps (% V5) | nodes (% V5) | pure | healthy |
+|---|---|---|---|---|
+| V1 | 6.9 | 3.0 | 70.2 / 82.1 | 10.0 / 14.3 |
+| V2 | 30.2 | 17.0 | 61.1 / 77.7 | 18.5 / 23.7 |
+| V3 | 30.2 | 17.8 | 60.4 / 77.0 | 18.3 / 23.4 |
+| V4 | 37.4 | 30.4 | 52.9 / 71.0 | 15.2 / 20.4 |
+| V5 | 100 | 100 | 49.9 / 67.3 | 14.5 / 19.6 |
+Holdout AUC of p_pure: pure 0.64 (V1 .57, V2 .62, V3 .63, V4 .62, V5 .65); healthy 0.56 (0.51-0.57).
+
+## Whole versions: people and pairs, same denominators (%; tune / holdout)
+| version | assembled | merged | split | unlinked | precision | recall | F1 |
+|---|---|---|---|---|---|---|---|
+| V1 | 0.1 / 0.2 | 0.1 / 0.0 | 99.8 / 99.8 | 97.8 / 97.8 | 72.7 / 84.1 | 0.2 / 0.2 | 0.3 / 0.3 |
+| V2 | 62.5 / 68.2 | 16.0 / 7.3 | 21.5 / 24.6 | 2.2 / 2.3 | 65.6 / 81.6 | 55.8 / 55.7 | 60.3 / 66.2 |
+| V3 | 62.9 / 68.7 | 16.4 / 7.5 | 20.7 / 23.8 | 2.0 / 2.1 | 64.7 / 81.0 | 56.6 / 56.5 | 60.4 / 66.6 |
+| V4 | 68.2 / 77.9 | 23.7 / 11.3 | 8.1 / 10.9 | 0.1 / 0.1 | 56.6 / 75.2 | 73.1 / 73.0 | 63.8 / 74.1 |
+| V5 | 65.9 / 77.3 | 28.2 / 14.2 | 6.0 / 8.5 | 0.0 / 0.0 | 49.4 / 69.4 | 75.5 / 75.4 | 59.7 / 72.3 |
+
+## Keeping only the top of V5 by p_pure (rest dissolved into singletons), tune
+| V5 kept (% comps) | nodes (% V5) | pure (holdout) | healthy (holdout) | assembled | merged | split | recall |
+|---|---|---|---|---|---|---|---|
+| 30.1 (all size 2, ties at 0.692) | 10.4 | 87.0 | 33.0 | 1.4 | 0.0 | 98.6 | 0.5 |
+| 51.7 | 20.8 | 83.1 | 26.3 | 4.8 | 0.4 | 94.8 | 2.6 |
+| 80.4 | 48.0 | 79.9 | 24.3 | 20.4 | 3.6 | 76.0 | 15.5 |
+| 100 | 100 | 67.3 | 19.6 | 65.9 | 28.2 | 6.0 | 75.5 |
+At V2's node coverage (17% vs 20.8%): top of V5 wins on component purity (83.1 vs 77.7 holdout) and healthy
+(26.3 vs 23.7), but assembles 4.8% of people vs 62.5% (recall 2.6 vs 55.8). Cutting V2 itself by p_pure also loses
+people fast (top 60% of V2: assembled 29.6%).
+
+## Link classes in V5 (917M links, 46.5M multi-node components)
+2-source links 0.7% of links; single-source links touching TTD / ID5_UID / ST 76%; id5 ID5_UID-ID5_UID alone 25% of
+links, in 68% of components. Rated V2 classes: tapad HEM-HEM 3.1% of links (12.7% of comps), tapad IDFA-IDFA 2.6% (9.2%).
+
+## Reading
+- Per person, V4 is best: most people assembled (68.2 / 77.9) and best F1 (63.8 / 74.1). It beats V5 on every
+  people measure but split (fewer merged: 23.7 vs 28.2).
+- V2 merges fewer people (16.0 vs 23.7) and has higher precision, but splits 21.5% (V4 8.1%). V2 vs V4 is a choice
+  between over-merging and splitting. V3 = V2. V1 links almost no one.
+- Per component (pure / healthy), V2 is best. Pure and healthy count components, not people, and their
+  denominators change by version, so they can't settle the trade-off on their own.
+- Filtering components by p_pure doesn't work: dissolving components splits people. Tighten links (the ladder)
+  instead. p_pure is a flag, not a filter (AUC 0.64 pure, 0.56 healthy).
+- Caveat: the population needs all of a person's components in the 15% component sample. That favours people that V5
+  keeps in one component, so split is understated for every version (V1..V4 components sit inside V5's).

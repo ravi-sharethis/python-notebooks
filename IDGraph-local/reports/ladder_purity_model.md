@@ -1,6 +1,6 @@
 # Component purity model (naive Bayes)
 
-Status: built 2026-11-17 and run on the 15% sample (results: `IDGraph-local/results/idgraph5_component_quality_sample15_2026-11-09.md`, last section). Owner: Ravi.
+Status: built 2026-11-17, run on the 15% sample; trade-off sections added and run 2026-12-01 (results: `IDGraph-local/results/idgraph5_component_quality_sample15_2026-11-09.md`, last two sections). Owner: Ravi.
 Notebook: `python-databricks/IDGraph/IDGraph_Ladder_Purity_Databricks.py`.
 
 ## What it does
@@ -28,7 +28,11 @@ split). It is never used to build a graph.
 | Affinity person | A person in the Affinity crosswalk |
 | Labelled node | A node that Affinity matches to exactly one Affinity person (only HEM, IDFA, AAID can be) |
 | Judgeable component | A component with 2 or more labelled nodes, so we can tell whether it holds one Affinity person or several |
-| Pure | A judgeable component whose labelled nodes all belong to one Affinity person |
+| Pure | A component with exactly 2 labelled nodes that belong to one Affinity person (completeness ignored) |
+| Healthy | Pure and complete: no Affinity person in it has nodes in another component, singletons included |
+| People population | Affinity persons with 2+ labelled nodes whose components all lie in the sample; the same people for V1 to V5 |
+| Assembled / merged / split | Per person: all labelled nodes in one component with no other person / sharing a component with another person / neither |
+| Precision / recall | Pairwise over labelled nodes: same-person pairs as a share of all labelled pairs in multi-node components / of all same-person pairs |
 | Tune / holdout | Affinity persons are split 70% / 30%; rates are measured on tune, predictions checked on holdout |
 
 ## Graph versions
@@ -250,3 +254,18 @@ tables and the ladder's pair lists: rates, the n - 1 picked links, nb_sum,
 - On holdout, predicted is about 0.15 below actual in every band: holdout holds
   30% of Affinity persons, so fewer over-merges are visible there. The ranking
   is unaffected.
+
+## Does the score help pick components? (run 2026-12-01)
+
+Definitions are in "Terms". Pure and healthy count components, so their denominator changes by version.
+Assembled, merged and split count a fixed set of people (tune 154,630, holdout 66,112).
+
+- Holdout AUC: pure 0.64, healthy 0.56. The score barely ranks completeness.
+- Keeping the top of V5 by `p_pure` and dissolving the rest into singletons:
+  - At V2's node coverage, it beats V2 on component purity (83.1 vs 77.7 holdout) and healthy (26.3 vs 23.7).
+  - But it assembles only 4.8% of people vs 62.5% for V2 (tune), with recall 2.6 vs 55.8.
+  - The top 30% of V5 are all size-2 components (scores tie at 0.692): a size cut.
+- Whole versions, people (tune): assembled V2 62.5, V4 68.2, V5 65.9; merged 16.0, 23.7, 28.2;
+  pairwise F1 60.3, 63.8, 59.7.
+- Use: the score flags likely over-merged components. Don't use it to filter: dissolving
+  components splits the people in them. Tightening links (the ladder) keeps people together.
