@@ -119,7 +119,9 @@ PURITY_BAND_WIDTH = 0.05
 N_SCORE_BINS = 1000
 LR_REG_PARAM = 0.001
 
-_inputs = [f"{LADDER_PATH}/eval_nodes{_LABEL_SUFFIX}"] + [f"{LADDER_PATH}/pairs_{v}{_LABEL_SUFFIX}" for v in VIA_LABELS] + [
+_inputs = [f"{LADDER_PATH}/eval_nodes{_LABEL_SUFFIX}", f"{LADDER_PATH}/version_components{_LABEL_SUFFIX}"] + [
+    f"{LADDER_PATH}/{s}{_LABEL_SUFFIX}/person_versions_v2" for s in SPLITS
+] + [f"{LADDER_PATH}/pairs_{v}{_LABEL_SUFFIX}" for v in VIA_LABELS] + [
     f"{A_TUNE_PATH}/{t}" for t in ("graph_pair_health", "token_health", "component_summary")
 ]
 _missing = [p for p in _inputs if not _path_exists(p)]
@@ -435,8 +437,10 @@ purity_scores = purity_scores_fn(component_scores, spark=spark, write_path=f"{PU
 # MAGIC **Curve:** rank a version's multi-node components by `p_pure` and keep the top ones.
 # MAGIC At each cut-off: share of V5's multi-node components and of the sample's nodes kept
 # MAGIC in them, and % pure of the kept components with REFERENCE_LABELLED labelled nodes
-# MAGIC (per split; holdout is the check). Whole versions V1..V4 are the points to beat:
-# MAGIC is the top of V5 purer than V_k at the same coverage?
+# MAGIC (per split; holdout is the check), and % healthy (pure and no Affinity person with
+# MAGIC nodes in another component, singletons included; the ladder's flag). Whole versions
+# MAGIC V1..V4 are the points to beat: is the top of V5 purer / healthier than V_k at the
+# MAGIC same coverage?
 # MAGIC
 # MAGIC **Link-class scale:** per link class (`<sources> <type pair>`) in V5: links (pairs
 # MAGIC sharing a key), V5 components holding at least one, and links the purity model picks
@@ -450,16 +454,41 @@ CURVE_STEP_PCT = 10
 
 
 @stage_dataframe(write_format="parquet")
-def coverage_bins_fn(scores_df, spark=None, write_path=None):
+def component_incomplete_fn(vc_df, person_dfs, spark=None, write_path=None):
+    # Same flag as the ladder: an Affinity person in the component has nodes in another component
+    # (singletons and components outside the evaluated set included). It does not depend on which
+    # other components a cut-off keeps: a dropped component's nodes become singletons, still elsewhere.
+    out = None
+    for s, person_df in zip(SPLITS, person_dfs):
+        inc = (
+            vc_df.filter(F.size(f"afs_list_{s}") > 0)
+            .select("version", "vcomp", F.explode(f"afs_list_{s}").alias("afs_id"))
+            .join(person_df.select("version", "afs_id", "n_spread"), on=["version", "afs_id"])
+            .groupBy("version", "vcomp")
+            .agg(F.max((F.col("n_spread") >= 2).cast("int")).alias(f"incomplete_{s}"))
+        )
+        out = inc if out is None else out.join(inc, on=["version", "vcomp"], how="full")
+    return out.fillna(0)
+
+
+@stage_dataframe(write_format="parquet")
+def coverage_bins_fn(scores_df, inc_df, spark=None, write_path=None):
     score_bin = F.least(F.floor(F.col("p_pure") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).cast("int")
     aggs = [F.count("*").alias("n_comps"), F.sum("size").alias("n_nodes")]
     for s in SPLITS:
         ref = F.col(f"n_single_{s}") == REFERENCE_LABELLED
+        pure = ref & (F.col(f"n_afs_{s}") == 1)
         aggs += [
             F.sum(ref.cast("long")).alias(f"n_ref_{s}"),
-            F.sum((ref & (F.col(f"n_afs_{s}") == 1)).cast("long")).alias(f"n_pure_{s}"),
+            F.sum(pure.cast("long")).alias(f"n_pure_{s}"),
+            F.sum((pure & (F.col(f"incomplete_{s}") == 0)).cast("long")).alias(f"n_healthy_{s}"),
         ]
-    return scores_df.groupBy("version", score_bin.alias("bin")).agg(*aggs)
+    return (
+        scores_df.join(inc_df, on=["version", "vcomp"], how="left")
+        .fillna(0, subset=[f"incomplete_{s}" for s in SPLITS])
+        .groupBy("version", score_bin.alias("bin"))
+        .agg(*aggs)
+    )
 
 
 @stage_dataframe(write_format="parquet")
@@ -477,7 +506,14 @@ def class_scale_fn(links_df, scores_df, spark=None, write_path=None):
     return links.join(picked, on="cls", how="left").fillna(0, subset=["n_picked"])
 
 
-coverage_bins = coverage_bins_fn(purity_scores, spark=spark, write_path=f"{PURITY_PATH}/coverage_bins")
+component_incomplete = component_incomplete_fn(
+    _read(f"{LADDER_PATH}/version_components{_LABEL_SUFFIX}"),
+    [_read(f"{LADDER_PATH}/{s}{_LABEL_SUFFIX}/person_versions_v2") for s in SPLITS],
+    spark=spark, write_path=f"{PURITY_PATH}/component_incomplete",
+)
+coverage_bins = coverage_bins_fn(
+    purity_scores, component_incomplete, spark=spark, write_path=f"{PURITY_PATH}/coverage_bins_v2"
+)
 class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_path=f"{PURITY_PATH}/class_scale")
 
 # COMMAND ----------
@@ -501,6 +537,7 @@ class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_
 # MAGIC | `comps_pct` | kept multi-node components as % of V5's multi-node components |
 # MAGIC | `nodes_pct` | nodes in the kept components as % of the sample's nodes (all are in V5's multi-node components) |
 # MAGIC | `pure_<split>` | % of kept components with REFERENCE_LABELLED labelled nodes that hold one Affinity person |
+# MAGIC | `healthy_<split>` | % of the same components that are pure and complete (no Affinity person of theirs has nodes in another component, singletons included) |
 # MAGIC | `keep_pct`, `p_pure_min` | curve: top share of the version's own components kept, and the lowest p_pure kept |
 # MAGIC | `n_links`, `links_pct` | class scale: links of the class in V5 (pairs sharing a key), % of all V5 links |
 # MAGIC | `n_comps`, `comps_pct` (class) | V5 multi-node components holding at least one link of the class, % of all (a component counts under each class it holds) |
@@ -569,7 +606,7 @@ print(_mean.round(3).T.to_string())
 print()
 
 _cb = coverage_bins.toPandas()
-_cnt = ["n_comps", "n_nodes"] + [f"n_{k}_{s}" for s in SPLITS for k in ("ref", "pure")]
+_cnt = ["n_comps", "n_nodes"] + [f"n_{k}_{s}" for s in SPLITS for k in ("ref", "pure", "healthy")]
 _tot_comps = int(_cb.loc[_cb["version"] == 5, "n_comps"].sum())
 _tot_nodes = int(_cb.loc[_cb["version"] == 5, "n_nodes"].sum())
 
@@ -580,7 +617,8 @@ def _coverage(c):
     out["comps_pct"] = 100 * c["n_comps"] / _tot_comps
     out["nodes_pct"] = 100 * c["n_nodes"] / _tot_nodes
     for s in SPLITS:
-        out[f"pure_{s}"] = 100 * c[f"n_pure_{s}"] / c[f"n_ref_{s}"].where(c[f"n_ref_{s}"] > 0)
+        for k in ("pure", "healthy"):
+            out[f"{k}_{s}"] = 100 * c[f"n_{k}_{s}"] / c[f"n_ref_{s}"].where(c[f"n_ref_{s}"] > 0)
     out["n_ref_holdout"] = c["n_ref_holdout"]
     return out
 
@@ -614,8 +652,8 @@ if 5 in _curves:
             _at = _curves[5][_curves[5][_m] >= _points.loc[_v, _m]].iloc[0]
             _rows.append({
                 "version": f"V{_v}", "matched_on": _m, "coverage_Vk": _points.loc[_v, _m], "coverage_V5_top": _at[_m],
-                "pure_holdout_Vk": _points.loc[_v, "pure_holdout"], "pure_holdout_V5_top": _at["pure_holdout"],
-                "pure_tune_Vk": _points.loc[_v, "pure_tune"], "pure_tune_V5_top": _at["pure_tune"],
+                **{f"{k}_{s}_{w}": (_points.loc[_v] if w == "Vk" else _at)[f"{k}_{s}"]
+                   for k in ("pure", "healthy") for s in ("holdout", "tune") for w in ("Vk", "V5_top")},
             })
     _match = pd.DataFrame(_rows)
     print("=== V_k vs the top of V5 (by p_pure) at the same coverage ===")
