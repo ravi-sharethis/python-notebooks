@@ -431,6 +431,57 @@ purity_scores = purity_scores_fn(component_scores, spark=spark, write_path=f"{PU
 
 # COMMAND ----------
 
+# MAGIC %md ## 5. Purity vs coverage, and link-class scale in V5
+# MAGIC **Curve:** rank a version's multi-node components by `p_pure` and keep the top ones.
+# MAGIC At each cut-off: share of V5's multi-node components and of the sample's nodes kept
+# MAGIC in them, and % pure of the kept components with REFERENCE_LABELLED labelled nodes
+# MAGIC (per split; holdout is the check). Whole versions V1..V4 are the points to beat:
+# MAGIC is the top of V5 purer than V_k at the same coverage?
+# MAGIC
+# MAGIC **Link-class scale:** per link class (`<sources> <type pair>`) in V5: links (pairs
+# MAGIC sharing a key), V5 components holding at least one, and links the purity model picks
+# MAGIC (n - 1 per component), each as % of the V5 total.
+
+# COMMAND ----------
+
+# Curve: versions ranked by p_pure; cut-offs keep the top CURVE_STEP_PCT, 2x, ... of the version's components.
+CURVE_VERSIONS = [2, 5]
+CURVE_STEP_PCT = 10
+
+
+@stage_dataframe(write_format="parquet")
+def coverage_bins_fn(scores_df, spark=None, write_path=None):
+    score_bin = F.least(F.floor(F.col("p_pure") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).cast("int")
+    aggs = [F.count("*").alias("n_comps"), F.sum("size").alias("n_nodes")]
+    for s in SPLITS:
+        ref = F.col(f"n_single_{s}") == REFERENCE_LABELLED
+        aggs += [
+            F.sum(ref.cast("long")).alias(f"n_ref_{s}"),
+            F.sum((ref & (F.col(f"n_afs_{s}") == 1)).cast("long")).alias(f"n_pure_{s}"),
+        ]
+    return scores_df.groupBy("version", score_bin.alias("bin")).agg(*aggs)
+
+
+@stage_dataframe(write_format="parquet")
+def class_scale_fn(links_df, scores_df, spark=None, write_path=None):
+    links = links_df.groupBy("cls").agg(
+        F.min("level").alias("level"), F.count("*").alias("n_links"), F.countDistinct("component").alias("n_comps")
+    )
+    picked = (
+        scores_df.filter(F.col("version") == 5)
+        .select(F.explode("tokens").alias("token", "n"))
+        .filter(F.col("token").startswith("link "))
+        .groupBy(F.expr("substring(token, 6)").alias("cls"))
+        .agg(F.sum("n").alias("n_picked"))
+    )
+    return links.join(picked, on="cls", how="left").fillna(0, subset=["n_picked"])
+
+
+coverage_bins = coverage_bins_fn(purity_scores, spark=spark, write_path=f"{PURITY_PATH}/coverage_bins")
+class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_path=f"{PURITY_PATH}/class_scale")
+
+# COMMAND ----------
+
 # MAGIC %md ## Results
 # MAGIC
 # MAGIC **Glossary**
@@ -447,6 +498,13 @@ purity_scores = purity_scores_fn(component_scores, spark=spark, write_path=f"{PU
 # MAGIC | `auc` | holdout AUC on components with REFERENCE_LABELLED labelled nodes (0.5 = chance) |
 # MAGIC | `predicted`, `actual` | mean p_pure vs actual share pure, holdout, per 10% band |
 # MAGIC | band rows | share of ALL multi-node components of the version whose p_pure falls in the band (PURITY_BAND_WIDTH wide, 0 to 1) |
+# MAGIC | `comps_pct` | kept multi-node components as % of V5's multi-node components |
+# MAGIC | `nodes_pct` | nodes in the kept components as % of the sample's nodes (all are in V5's multi-node components) |
+# MAGIC | `pure_<split>` | % of kept components with REFERENCE_LABELLED labelled nodes that hold one Affinity person |
+# MAGIC | `keep_pct`, `p_pure_min` | curve: top share of the version's own components kept, and the lowest p_pure kept |
+# MAGIC | `n_links`, `links_pct` | class scale: links of the class in V5 (pairs sharing a key), % of all V5 links |
+# MAGIC | `n_comps`, `comps_pct` (class) | V5 multi-node components holding at least one link of the class, % of all (a component counts under each class it holds) |
+# MAGIC | `n_picked`, `picked_pct` | links of the class the purity model picks in V5 (n - 1 per component), % of all picked |
 
 # COMMAND ----------
 
@@ -508,6 +566,71 @@ _mean = (
 print("=== predicted purity of ALL multi-node components: % per p_pure band, by version ===")
 print(_dist.to_string())
 print(_mean.round(3).T.to_string())
+print()
+
+_cb = coverage_bins.toPandas()
+_cnt = ["n_comps", "n_nodes"] + [f"n_{k}_{s}" for s in SPLITS for k in ("ref", "pure")]
+_tot_comps = int(_cb.loc[_cb["version"] == 5, "n_comps"].sum())
+_tot_nodes = int(_cb.loc[_cb["version"] == 5, "n_nodes"].sum())
+
+
+def _coverage(c):
+    """c: counts per row (n_comps, n_nodes, n_ref_*, n_pure_*) -> coverage vs V5 and % pure per split."""
+    out = pd.DataFrame(index=c.index)
+    out["comps_pct"] = 100 * c["n_comps"] / _tot_comps
+    out["nodes_pct"] = 100 * c["n_nodes"] / _tot_nodes
+    for s in SPLITS:
+        out[f"pure_{s}"] = 100 * c[f"n_pure_{s}"] / c[f"n_ref_{s}"].where(c[f"n_ref_{s}"] > 0)
+    out["n_ref_holdout"] = c["n_ref_holdout"]
+    return out
+
+
+def _round1(df):
+    return df.round({c: 1 for c in df.columns if c != "p_pure_min"})
+
+
+_points = _coverage(_cb.groupby("version")[_cnt].sum())
+print(f"=== whole versions: coverage vs V5 ({_tot_comps:,} multi-node components, {_tot_nodes:,} nodes) and % pure ===")
+print(_round1(_points).to_string())
+print()
+
+_curves = {}
+for _v in CURVE_VERSIONS:
+    _g = _cb[_cb["version"] == _v].sort_values("bin", ascending=False).reset_index(drop=True)
+    _cum = _g[_cnt].cumsum()
+    _c = _coverage(_cum)
+    _c.insert(0, "keep_pct", 100 * _cum["n_comps"] / _g["n_comps"].sum())
+    _c.insert(1, "p_pure_min", _g["bin"] / N_SCORE_BINS)
+    _curves[_v] = _c
+    _steps = pd.DataFrame([_c[_c["keep_pct"] >= k].iloc[0] for k in range(CURVE_STEP_PCT, 101, CURVE_STEP_PCT)])
+    print(f"=== V{_v} ranked by p_pure: keep the top components (cut-offs every {CURVE_STEP_PCT}% of V{_v}'s components) ===")
+    print(_round1(_steps).to_string(index=False))
+    print()
+
+if 5 in _curves:
+    _rows = []
+    for _v in [v for v in VERSIONS if v < 5]:
+        for _m in ("nodes_pct", "comps_pct"):
+            _at = _curves[5][_curves[5][_m] >= _points.loc[_v, _m]].iloc[0]
+            _rows.append({
+                "version": f"V{_v}", "matched_on": _m, "coverage_Vk": _points.loc[_v, _m], "coverage_V5_top": _at[_m],
+                "pure_holdout_Vk": _points.loc[_v, "pure_holdout"], "pure_holdout_V5_top": _at["pure_holdout"],
+                "pure_tune_Vk": _points.loc[_v, "pure_tune"], "pure_tune_V5_top": _at["pure_tune"],
+            })
+    _match = pd.DataFrame(_rows)
+    print("=== V_k vs the top of V5 (by p_pure) at the same coverage ===")
+    print(_match.round(1).to_string(index=False))
+    print()
+
+_cs = class_scale.toPandas()
+_cs["links_pct"] = 100 * _cs["n_links"] / _cs["n_links"].sum()
+_cs["comps_pct"] = 100 * _cs["n_comps"] / _tot_comps
+_cs["picked_pct"] = 100 * _cs["n_picked"] / _cs["n_picked"].sum()
+_cs = _cs.sort_values("n_links", ascending=False)[
+    ["cls", "level", "n_links", "links_pct", "n_comps", "comps_pct", "n_picked", "picked_pct"]
+]
+print(f"=== link classes in V5: {int(_cs['n_links'].sum()):,} links, {int(_cs['n_picked'].sum()):,} picked, {_tot_comps:,} components ===")
+print(_cs.round(2).to_string(index=False))
 
 # COMMAND ----------
 
@@ -521,3 +644,10 @@ print("# predicted purity distribution (% per band, columns = version)")
 print(_dist.to_csv())
 print("# means per version")
 print(_mean.to_csv())
+print("# whole versions: coverage and % pure")
+print(_points.to_csv())
+for _v, _c in _curves.items():
+    print(f"# curve V{_v} (one row per score bin, top first)")
+    print(_c.to_csv(index=False))
+print("# link classes in V5")
+print(_cs.to_csv(index=False))
