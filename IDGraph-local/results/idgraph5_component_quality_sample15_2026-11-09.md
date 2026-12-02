@@ -361,3 +361,20 @@ By labelled nodes (all versions): homogeneous 2: 0.638, 3-4: 0.653, 5+: 0.681.
   marks splits (cheaper) and the score barely predicts it (AUC 0.57).
 - Scale: a scored V5 can match V2's quality at 85% of components, but almost all of that extra scale is in
   components Affinity can't check. V2's gains are verified; the scored V5's are an extrapolation.
+
+## Rebased: V5's judged components = 100 (2026-12-01)
+Comps = % of V5's 46.5M multi-node components (scale). Judged (2+ labelled nodes), homogeneous, mixed and net
+(homogeneous - mixed) = % of V5's judged components (tune 788,078; holdout 276,386).
+| version | comps (% V5) | judged | homogeneous | mixed | net | mixed share | judged (holdout) | homogeneous / mixed (holdout) |
+|---|---|---|---|---|---|---|---|---|
+| V1 | 6.9 | 0.3 | 0.2 | 0.1 | +0.1 | 29.4 | 0.3 | 0.2 / 0.1 |
+| V2 | 30.2 | 69.5 | 41.7 | 27.8 | +13.9 | 40.1 | 70.9 | 55.1 / 15.9 |
+| V3 | 30.2 | 71.0 | 42.0 | 29.0 | +13.0 | 40.9 | 72.3 | 55.6 / 16.6 |
+| V4 | 37.4 | 95.3 | 48.0 | 47.2 | +0.8 | 49.6 | 94.7 | 66.6 / 28.1 |
+| V5 | 100 | 100 | 46.0 | 54.0 | -8.1 | 54.0 | 100 | 65.5 / 34.5 |
+| top of V5, last cut as clean as V2 (p >= 0.534) | 84.8 | ~29.5 | ~17.7 | ~11.8 | ~+5.9 | 40.0 | | |
+~ = from rounded output; the next run (V5 score cut-off sweep) gives exact values.
+- V2 -> V4: +50K homogeneous, +153K mixed (3 mixed per homogeneous). V4 -> V5: -16K homogeneous, +54K mixed.
+- V4 beats V2 only if a mixed component costs less than ~1/3 of a homogeneous one's value.
+- The 85% cut is the crossing point (the last p_homogeneous cut-off where V5's mixed share is no worse than V2's).
+  It has 2.8x V2's components but ~0.4x its judged / homogeneous components.

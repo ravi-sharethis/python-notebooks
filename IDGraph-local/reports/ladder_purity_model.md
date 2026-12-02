@@ -281,10 +281,10 @@ Assembled, merged and split count a fixed set of people (tune 154,630, holdout 6
 
 ## Components on V5's denominator (run 2026-12-01, commit 1f319e5)
 
-All as % of V5's 46.5M multi-node components. Judged = 2+ labelled nodes. Mixed share = mixed / judged.
+Scale as % of V5's 46.5M multi-node components; judged / homogeneous / mixed as % of V5's judged components (V5 = 100). Judged = 2+ labelled nodes. Mixed share = mixed / judged.
 
 - Holdout AUC of `p_pure`, 2+ labelled nodes: homogeneous V1 0.56, V2 0.61, V3 0.62, V4 0.62, V5 0.66 (all 0.64);
   exact 0.53 to 0.58 (all 0.57).
-- V2 vs V5 (tune): homogeneous 0.71 vs 0.78, mixed 0.47 vs 0.92, mixed share 40 vs 54.
+- V2 vs V5 (tune, % of V5's judged components): judged 69.5 vs 100, homogeneous 41.7 vs 46.0, mixed 27.8 vs 54.0, mixed share 40 vs 54.
 - The largest top of V5 that is as clean as V2 keeps 84.8% of components and 55% of nodes. But 99.4% of it
   can't be judged, so the score's quality there is unverified.

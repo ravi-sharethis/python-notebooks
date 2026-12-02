@@ -1080,3 +1080,8 @@ Purity notebook sections 5-6 (commits 4ef3fd9, 35d7d25, fdb6a53, 91bbe1b). Numbe
 - **Top of V5 at V2's quality.** It keeps 85% of components and 55% of nodes, but 99.4% of it can't be judged (mostly TTD / ID5_UID / ST).
 - **Recommendation.** V2, whose quality is verified. A scored V5 offers more scale only on unverifiable components.
 - **Next.** Split V5 into TTD / ID5_UID / ST steps to see which unlabelled class carries that scale.
+
+**Rebase + sweep (2026-12-01).** Judged / homogeneous / mixed are now % of V5's judged components (V5 = 100).
+Tune: V2 69.5 judged, 41.7 homogeneous, 27.8 mixed (net +13.9); V4 95.3 / 48.0 / 47.2 (+0.8); V5 100 / 46.0 / 54.0 (-8.1).
+The "top 85%" is the crossing point, the last score cut-off (0.534) where V5 is as clean as V2. A full cut-off sweep
+plus crossings (as clean as V2; max net) was added to the notebook; numbers follow from the next run.
