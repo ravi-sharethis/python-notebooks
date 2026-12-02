@@ -1,11 +1,17 @@
-# Component purity model (naive Bayes)
+# Component purity model (naive Bayes): P(homogeneous) and P(exact)
+
+**Terms (renamed 2026-12-01):** *homogeneous* (was pure) = one Affinity person among the labelled nodes;
+*exact* (was healthy) = homogeneous and holding all that person's labelled nodes; *mixed* (was over-merged) =
+2+ Affinity persons; *fragmented* (was split / incomplete) = a person spread over 2+ components; *unverifiable*
+(was can't tell) = fewer than 2 labelled nodes. Scores: P(homogeneous) (stored as `p_pure`), P(exact).
+
 
 Status: built 2026-11-17, run on the 15% sample; trade-off sections added and run 2026-12-01 (results: `IDGraph-local/results/idgraph5_component_quality_sample15_2026-11-09.md`, last two sections). Owner: Ravi.
 Notebook: `python-databricks/IDGraph/IDGraph_Ladder_Purity_Databricks.py`.
 
 ## What it does
 
-For every multi-node component of an ID graph, the model predicts **P(pure)**:
+For every multi-node component of an ID graph, the model predicts **P(homogeneous)**:
 the probability that all the nodes in the component belong to one Affinity
 person. We use it to compare graph versions V1 to V5 (see "Graph versions"),
 including the many components Affinity can't check directly.
@@ -28,8 +34,11 @@ split). It is never used to build a graph.
 | Affinity person | A person in the Affinity crosswalk |
 | Labelled node | A node that Affinity matches to exactly one Affinity person (only HEM, IDFA, AAID can be) |
 | Judgeable component | A component with 2 or more labelled nodes, so we can tell whether it holds one Affinity person or several |
-| Pure | A component with exactly 2 labelled nodes that belong to one Affinity person (completeness ignored) |
-| Healthy | Pure and complete: no Affinity person in it has nodes in another component, singletons included |
+| Homogeneous | A component whose labelled nodes (2 or more) all belong to one Affinity person; completeness ignored. The score is calibrated on components with exactly 2 |
+| Mixed | A component whose labelled nodes belong to 2+ Affinity persons |
+| Fragmented | An Affinity person whose labelled nodes are spread over 2+ components, singletons included |
+| Unverifiable | A component with fewer than 2 labelled nodes |
+| Exact | Homogeneous and complete: no Affinity person in it has nodes in another component, singletons included |
 | People population | Affinity persons with 2+ labelled nodes whose components all lie in the sample; the same people for V1 to V5 |
 | Assembled / merged / split | Per person: all labelled nodes in one component with no other person / sharing a component with another person / neither |
 | Precision / recall | Pairwise over labelled nodes: same-person pairs as a share of all labelled pairs in multi-node components / of all same-person pairs |
@@ -64,9 +73,9 @@ split, judgeable components, per component size bucket (2, 3-4, 5-8, 9-16,
 
 | Rate | What it is | Notebook A table |
 | --- | --- | --- |
-| Size prior | share of judgeable components of that size that are pure | component summary |
-| Link rate | share of judgeable components of that size containing a link of the class that are pure | pair table (`graph_pair_health`) |
-| Node rate | share of judgeable components of that size containing the node token that are pure | token table (`token_health`) |
+| Size prior | share of judgeable components of that size that are homogeneous | component summary |
+| Link rate | share of judgeable components of that size containing a link of the class that are homogeneous | pair table (`graph_pair_health`) |
+| Node rate | share of judgeable components of that size containing the node token that are homogeneous | token table (`token_health`) |
 
 Link and node rates are looked up at the bucket matching the component's size.
 If a cell has fewer than 50 judgeable components, the rate falls back to the
@@ -112,13 +121,13 @@ logit(p) = ln(p / (1 - p)). Every rate is taken at the component's size.
 1. **Start** at logit(size prior).
 2. **Each picked link** adds logit(link rate) - logit(size prior).
 3. **Each node** adds logit(node rate) - logit(size prior).
-4. **Convert:** P(pure) = 1 / (1 + e^(-sum)). This is `p_raw`, the naive
+4. **Convert:** P(homogeneous) = 1 / (1 + e^(-sum)). This is `p_raw`, the naive
    Bayes score.
 5. **Recalibrate** (`p_pure`): the same naive Bayes score, passed through a
    small logistic calibration on (sum, log2 size). The rates are unchanged; the
    calibration only corrects over-confidence, because naive Bayes treats tokens
    as independent and big components pile up evidence. Then **check on
-   holdout**: AUC and predicted vs actual share pure, per version.
+   holdout**: AUC and predicted vs actual share homogeneous, per version.
 
 Two diagnostic scores sit next to it:
 
@@ -153,7 +162,7 @@ by liid and tapad, h2 and i2 by tapad only.
 | node tapad:HEM (h2) | 0.68 | +0.13 |
 | node tapad:IDFA (i2) | 0.64 | -0.04 |
 | **Sum** | | **+0.91** |
-| **P(pure)** = 1 / (1 + e^-0.91) | | **0.71** |
+| **P(homogeneous)** = 1 / (1 + e^-0.91) | | **0.71** |
 | p_best (start + strongest token, the two-source link +0.33) | | 0.72 |
 | p_worst (start + weakest picked link, tapad IDFA-IDFA +0.04) | | 0.66 |
 
@@ -169,7 +178,7 @@ both sources or by tapad only:
 | HEM node | liid+tapad:HEM, rate 0.69: -0.05 | tapad:HEM, rate 0.71: +0.05 |
 | IDFA node | liid+tapad:IDFA, rate 0.66: -0.18 | tapad:IDFA, rate 0.70: 0.00 |
 | **Sum** | **+1.16** | **+0.71** |
-| **P(pure)** | **0.76** | **0.67** |
+| **P(homogeneous)** | **0.76** | **0.67** |
 
 The second source lifts the component from 0.67 to 0.76, through the link.
 
@@ -186,12 +195,12 @@ rate: it comes from judgeable components containing such a link.
 | node liid+tapad:HEM (H1) | rate at size 2 = 0.694: -0.03 | raw rate 0.246: -0.96 |
 | node liid+tapad:ST (ST1) | rate at size 2 = 0.691: -0.04 | raw rate 0.227: -1.06 |
 | **Sum** | **+1.03** | **-3.19** |
-| **P(pure)** | **0.74** | **0.04** |
+| **P(homogeneous)** | **0.74** | **0.04** |
 
-Raw rates mostly describe big components, which are rarely pure; used raw,
-they would make a small 2-node component look 4% pure. Taking every rate at the
+Raw rates mostly describe big components, which are rarely homogeneous; used raw,
+they would make a small 2-node component look 4% homogeneous. Taking every rate at the
 component's own size avoids counting size twice: tokens then only say whether
-the component is purer or less pure than its size predicts.
+the component is purer or less homogeneous than its size predicts.
 
 ## What is not scored
 
@@ -257,15 +266,25 @@ tables and the ladder's pair lists: rates, the n - 1 picked links, nb_sum,
 
 ## Does the score help pick components? (run 2026-12-01)
 
-Definitions are in "Terms". Pure and healthy count components, so their denominator changes by version.
+Definitions are in "Terms". Homogeneous and exact count components, so their denominator changes by version.
 Assembled, merged and split count a fixed set of people (tune 154,630, holdout 66,112).
 
-- Holdout AUC: pure 0.64, healthy 0.56. The score barely ranks completeness.
+- Holdout AUC: homogeneous 0.64, exact 0.56. The score barely ranks completeness.
 - Keeping the top of V5 by `p_pure` and dissolving the rest into singletons:
-  - At V2's node coverage, it beats V2 on component purity (83.1 vs 77.7 holdout) and healthy (26.3 vs 23.7).
+  - At V2's node coverage, it beats V2 on component purity (83.1 vs 77.7 holdout) and exact (26.3 vs 23.7).
   - But it assembles only 4.8% of people vs 62.5% for V2 (tune), with recall 2.6 vs 55.8.
   - The top 30% of V5 are all size-2 components (scores tie at 0.692): a size cut.
 - Whole versions, people (tune): assembled V2 62.5, V4 68.2, V5 65.9; merged 16.0, 23.7, 28.2;
   pairwise F1 60.3, 63.8, 59.7.
-- Use: the score flags likely over-merged components. Don't use it to filter: dissolving
+- Use: the score flags likely mixed components. Don't use it to filter: dissolving
   components splits the people in them. Tightening links (the ladder) keeps people together.
+
+## Components on V5's denominator (run 2026-12-01, commit 1f319e5)
+
+All as % of V5's 46.5M multi-node components. Judged = 2+ labelled nodes. Mixed share = mixed / judged.
+
+- Holdout AUC of `p_pure`, 2+ labelled nodes: homogeneous V1 0.56, V2 0.61, V3 0.62, V4 0.62, V5 0.66 (all 0.64);
+  exact 0.53 to 0.58 (all 0.57).
+- V2 vs V5 (tune): homogeneous 0.71 vs 0.78, mixed 0.47 vs 0.92, mixed share 40 vs 54.
+- The largest top of V5 that is as clean as V2 keeps 84.8% of components and 55% of nodes. But 99.4% of it
+  can't be judged, so the score's quality there is unverified.

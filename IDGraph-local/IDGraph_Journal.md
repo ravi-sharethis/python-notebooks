@@ -1030,11 +1030,17 @@ from 2 sources = one link. Scores p_raw, p_pure (size-calibrated), p_best, p_wor
 
 ## 16. Quality vs scale on fixed denominators (2026-12-01)
 
+**Terms (renamed 2026-12-01):** *homogeneous* (was pure) = one Affinity person among the labelled nodes;
+*exact* (was healthy) = homogeneous and holding all that person's labelled nodes; *mixed* (was over-merged) =
+2+ Affinity persons; *fragmented* (was split / incomplete) = a person spread over 2+ components; *unverifiable*
+(was can't tell) = fewer than 2 labelled nodes. Scores: P(homogeneous) (stored as `p_pure`), P(exact).
+
+
 Purity notebook sections 5-6 (commits 4ef3fd9, 35d7d25, fdb6a53, 91bbe1b). Numbers: last section of
 `results/idgraph5_component_quality_sample15_2026-11-09.md`.
 - **Definitions.**
-  - Pure = component with exactly 2 labelled nodes, one Affinity person.
-  - Healthy = pure and complete: no person in it has nodes elsewhere.
+  - Homogeneous = component with exactly 2 labelled nodes, one Affinity person.
+  - Exact = homogeneous and complete: no person in it has nodes elsewhere.
   - Both count components, so the denominator changes by version.
   - For the trade-off we fixed the denominator: 154,630 tune / 66,112 holdout Affinity persons with 2+ labelled nodes, all components in the sample.
   - Per person: assembled (one component, no one else), merged (shares a component), split (neither).
@@ -1049,10 +1055,28 @@ Purity notebook sections 5-6 (commits 4ef3fd9, 35d7d25, fdb6a53, 91bbe1b). Numbe
   | F1 | 60.3 | 63.8 | 59.7 |
 
   - Holdout is higher but has the same order.
-  - V4 beats V5 on every people measure except split. V2 vs V4 = over-merging vs splitting.
+  - V4 beats V5 on every people measure except fragmented. V2 vs V4 = mixing vs fragmenting.
   - V1 links almost no one: 0.1% assembled.
-  - Per component, V2 is still best (healthy 18.5 vs 15.2 for V4).
+  - Per component, V2 is still best (exact 18.5 vs 15.2 for V4).
 - **Score filter rejected.** Top of V5 by p_pure at V2's coverage: purer components, but 4.8% of people assembled vs 62.5% for V2. Dissolving components splits people.
-  - p_pure is a flag, not a filter: AUC 0.64 for pure, 0.56 for healthy.
+  - p_pure is a flag, not a filter: AUC 0.64 for homogeneous, 0.56 for exact.
 - **Caveat.** The population needs every component in the 15% sample, which understates split.
-- **Next.** Choose V2 or V4: what costs more, merging two people or splitting one? Then split V5 into TTD / ID5_UID / ST steps, and reattach for whichever version is chosen.
+- **Next (superseded below).** The people view is kept as backup.
+
+**Decision unit = components (2026-12-01, commit 1f319e5).**
+- The user cares about components. A mixed component (2+ Affinity persons) costs more than a homogeneous one gains.
+- Denominator = V5's 46.5M multi-node components.
+- Tune, % of V5 components:
+
+  | | homogeneous | mixed | mixed share |
+  |---|---|---|---|
+  | V2 | 0.71 | 0.47 | 40% |
+  | V4 | 0.81 | 0.80 | 50% |
+  | V5 | 0.78 | 0.92 | 54% |
+
+  - V2 keeps 91% of V5's homogeneous components and 51% of its mixed ones.
+  - Exact share agrees: V2 17.7, V5 12.9.
+- **AUC.** Holdout AUC of p_pure on 2+ labelled nodes: 0.56 to 0.66 by version (0.64 overall); exact 0.57.
+- **Top of V5 at V2's quality.** It keeps 85% of components and 55% of nodes, but 99.4% of it can't be judged (mostly TTD / ID5_UID / ST).
+- **Recommendation.** V2, whose quality is verified. A scored V5 offers more scale only on unverifiable components.
+- **Next.** Split V5 into TTD / ID5_UID / ST steps to see which unlabelled class carries that scale.

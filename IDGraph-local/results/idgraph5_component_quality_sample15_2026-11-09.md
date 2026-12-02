@@ -254,13 +254,18 @@ calibration ~0.15 below actual in every band (tune vs holdout split effect). Ord
 measured purity (V1 > V2 ~ V3 > V4 ~ V5). Lift fallback: 163/513 link cells, 53/198 node cells.
 
 ---
-# Healthy, purity vs coverage, and people on fixed denominators (runs 2026-12-01, commits 4ef3fd9..91bbe1b)
+**Terms (renamed 2026-12-01):** *homogeneous* (was pure) = one Affinity person among the labelled nodes;
+*exact* (was healthy) = homogeneous and holding all that person's labelled nodes; *mixed* (was over-merged) =
+2+ Affinity persons; *fragmented* (was split / incomplete) = a person spread over 2+ components; *unverifiable*
+(was can't tell) = fewer than 2 labelled nodes. Scores: P(homogeneous) (stored as `p_pure`), P(exact).
+
+# Exact (was healthy), purity vs coverage, and people on fixed denominators (runs 2026-12-01, commits 4ef3fd9..91bbe1b)
 Purity notebook sections 5 and 6 (`IDGraph_Ladder_Purity_Databricks.py`), 15% sample.
 
 **Definitions**
-- **Pure**: a component with exactly 2 labelled nodes that belong to one Affinity person. Ignores completeness.
-- **Healthy**: pure and complete: no Affinity person in it has nodes in another component (singletons included).
-- Pure and healthy are per component, so their denominator (components with 2 labelled nodes) changes by version.
+- **Homogeneous**: a component with exactly 2 labelled nodes that belong to one Affinity person. Ignores completeness.
+- **Exact**: homogeneous and complete: no Affinity person in it has nodes in another component (singletons included).
+- Homogeneous and exact are per component, so their denominator (components with 2 labelled nodes) changes by version.
 - **People (fixed denominator)**: Affinity persons with 2+ labelled nodes whose today-components all lie in the sample:
   tune 154,630, holdout 66,112 (450,521 / 193,984 excluded). Same people for V1..V5.
   - **Assembled**: all their labelled nodes in one multi-node component holding no other person.
@@ -270,14 +275,14 @@ Purity notebook sections 5 and 6 (`IDGraph_Ladder_Purity_Databricks.py`), 15% sa
   components; recall = same-person pairs together / all same-person pairs in the sample (same total for every version, checked).
 
 ## Whole versions: component purity (2 labelled nodes; tune / holdout)
-| version | comps (% V5) | nodes (% V5) | pure | healthy |
+| version | comps (% V5) | nodes (% V5) | homogeneous | exact |
 |---|---|---|---|---|
 | V1 | 6.9 | 3.0 | 70.2 / 82.1 | 10.0 / 14.3 |
 | V2 | 30.2 | 17.0 | 61.1 / 77.7 | 18.5 / 23.7 |
 | V3 | 30.2 | 17.8 | 60.4 / 77.0 | 18.3 / 23.4 |
 | V4 | 37.4 | 30.4 | 52.9 / 71.0 | 15.2 / 20.4 |
 | V5 | 100 | 100 | 49.9 / 67.3 | 14.5 / 19.6 |
-Holdout AUC of p_pure: pure 0.64 (V1 .57, V2 .62, V3 .63, V4 .62, V5 .65); healthy 0.56 (0.51-0.57).
+Holdout AUC of p_pure: homogeneous 0.64 (V1 .57, V2 .62, V3 .63, V4 .62, V5 .65); exact 0.56 (0.51-0.57).
 
 ## Whole versions: people and pairs, same denominators (%; tune / holdout)
 | version | assembled | merged | split | unlinked | precision | recall | F1 |
@@ -289,13 +294,13 @@ Holdout AUC of p_pure: pure 0.64 (V1 .57, V2 .62, V3 .63, V4 .62, V5 .65); healt
 | V5 | 65.9 / 77.3 | 28.2 / 14.2 | 6.0 / 8.5 | 0.0 / 0.0 | 49.4 / 69.4 | 75.5 / 75.4 | 59.7 / 72.3 |
 
 ## Keeping only the top of V5 by p_pure (rest dissolved into singletons), tune
-| V5 kept (% comps) | nodes (% V5) | pure (holdout) | healthy (holdout) | assembled | merged | split | recall |
+| V5 kept (% comps) | nodes (% V5) | homogeneous (holdout) | exact (holdout) | assembled | merged | split | recall |
 |---|---|---|---|---|---|---|---|
 | 30.1 (all size 2, ties at 0.692) | 10.4 | 87.0 | 33.0 | 1.4 | 0.0 | 98.6 | 0.5 |
 | 51.7 | 20.8 | 83.1 | 26.3 | 4.8 | 0.4 | 94.8 | 2.6 |
 | 80.4 | 48.0 | 79.9 | 24.3 | 20.4 | 3.6 | 76.0 | 15.5 |
 | 100 | 100 | 67.3 | 19.6 | 65.9 | 28.2 | 6.0 | 75.5 |
-At V2's node coverage (17% vs 20.8%): top of V5 wins on component purity (83.1 vs 77.7 holdout) and healthy
+At V2's node coverage (17% vs 20.8%): top of V5 wins on component purity (83.1 vs 77.7 holdout) and exact
 (26.3 vs 23.7), but assembles 4.8% of people vs 62.5% (recall 2.6 vs 55.8). Cutting V2 itself by p_pure also loses
 people fast (top 60% of V2: assembled 29.6%).
 
@@ -304,13 +309,55 @@ people fast (top 60% of V2: assembled 29.6%).
 links, in 68% of components. Rated V2 classes: tapad HEM-HEM 3.1% of links (12.7% of comps), tapad IDFA-IDFA 2.6% (9.2%).
 
 ## Reading
-- Per person, V4 is best: most people assembled (68.2 / 77.9) and best F1 (63.8 / 74.1). It beats V5 on every
+- (People view, kept as backup; the decision uses components, see the next section.) Per person, V4 is best: most people assembled (68.2 / 77.9) and best F1 (63.8 / 74.1). It beats V5 on every
   people measure but split (fewer merged: 23.7 vs 28.2).
 - V2 merges fewer people (16.0 vs 23.7) and has higher precision, but splits 21.5% (V4 8.1%). V2 vs V4 is a choice
-  between over-merging and splitting. V3 = V2. V1 links almost no one.
-- Per component (pure / healthy), V2 is best. Pure and healthy count components, not people, and their
+  between mixing and splitting. V3 = V2. V1 links almost no one.
+- Per component (homogeneous / exact), V2 is best. Homogeneous and exact count components, not people, and their
   denominators change by version, so they can't settle the trade-off on their own.
 - Filtering components by p_pure doesn't work: dissolving components splits people. Tighten links (the ladder)
-  instead. p_pure is a flag, not a filter (AUC 0.64 pure, 0.56 healthy).
+  instead. p_pure is a flag, not a filter (AUC 0.64 homogeneous, 0.56 exact).
 - Caveat: the population needs all of a person's components in the 15% component sample. That favours people that V5
   keeps in one component, so split is understated for every version (V1..V4 components sit inside V5's).
+
+---
+# Components on V5's denominator (run 2026-12-01, commit 1f319e5)
+Everything as % of V5's 46,512,912 multi-node components (15% sample), so V1..V5 and the score cut-offs share
+one denominator. **Judged** = 2+ labelled nodes (1.7% of V5). **Homogeneous** = all one Affinity person;
+**mixed** = 2+ Affinity persons; **exact** = homogeneous and complete; **unverifiable** = fewer than 2 labelled nodes.
+**Mixed share** = mixed / judged; **exact share** = exact / judged.
+
+## Whole versions (tune; holdout in brackets)
+| version | comps | nodes | homogeneous | mixed | exact | unverifiable | mixed share | exact share |
+|---|---|---|---|---|---|---|---|---|
+| V1 | 6.88 | 2.96 | 0.00 | 0.00 | 0.00 | 6.88 | 29.4 (17.3) | 9.9 (13.7) |
+| V2 | 30.17 | 16.96 | 0.71 | 0.47 | 0.21 | 28.99 | 40.1 (22.4) | 17.7 (23.0) |
+| V3 | 30.22 | 17.80 | 0.71 | 0.49 | 0.21 | 29.02 | 40.9 (23.1) | 17.4 (22.8) |
+| V4 | 37.39 | 30.36 | 0.81 | 0.80 | 0.23 | 35.77 | 49.6 (29.7) | 14.0 (19.7) |
+| V5 | 100 | 100 | 0.78 | 0.92 | 0.22 | 98.31 | 54.0 (34.5) | 12.9 (18.5) |
+Counts (tune): homogeneous V2 328,235 vs V5 362,210; mixed 219,308 vs 425,868. Mixed added per homogeneous added:
+V3 3.8, V4 3.0 (vs previous version); V4 -> V5 loses homogeneous. Same order at 2, 3-4 and 5+ labelled nodes; the gap grows
+with labelled nodes (mixed share 5+: V2 54.5, V5 79.9 tune).
+
+## Holdout AUC of p_pure, components with 2+ labelled nodes
+| | V1 | V2 | V3 | V4 | V5 | all |
+|---|---|---|---|---|---|---|
+| n | 803 | 195,989 | 199,679 | 261,791 | 276,386 | 934,648 |
+| homogeneous | 0.565 | 0.610 | 0.621 | 0.617 | 0.663 | 0.644 |
+| exact | 0.530 | 0.547 | 0.552 | 0.556 | 0.581 | 0.569 |
+By labelled nodes (all versions): homogeneous 2: 0.638, 3-4: 0.653, 5+: 0.681.
+
+## Top of V5 by p_pure vs V2
+- At V2's quality (largest top of V5 with mixed share <= V2's): 84.8% of components, 55.2% of nodes (V2: 30.2%, 17.0%);
+  holdout 86.2% / 57.4%. Exact share gives the same cut (85.2%).
+- But it holds fewer judged components: homogeneous 0.30 vs 0.71, mixed 0.20 vs 0.47. 99.4% of its components can't
+  be judged (V2: 96.1%); these are mostly TTD / ID5_UID / ST components, so their quality is unverified.
+- At V2's coverage (30% of components) the top of V5 is all size-2 components with almost nothing judged.
+
+## Reading
+- V2 is cleaner than V5: it keeps 91% of V5's homogeneous components and 51% of its mixed ones (mixed share 40 vs 54
+  tune, 22 vs 34 holdout). Exact share agrees (17.7 vs 12.9). V3 = V2; V4 sits between; V1 has no scale.
+- Metric: mixed share (homogeneous vs mixed) is primary because mixing is the costly error; exact share also
+  marks splits (cheaper) and the score barely predicts it (AUC 0.57).
+- Scale: a scored V5 can match V2's quality at 85% of components, but almost all of that extra scale is in
+  components Affinity can't check. V2's gains are verified; the scored V5's are an extrapolation.

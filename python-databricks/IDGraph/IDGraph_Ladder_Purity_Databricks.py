@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # ID Graph -- ladder purity: naive Bayes P(pure) for every component of V1..V5
+# MAGIC # ID Graph -- ladder purity: naive Bayes P(homogeneous) and P(exact) for every component of V1..V5
 # MAGIC
 # MAGIC Scores how pure each multi-node component is (pure = one Affinity person),
 # MAGIC whatever version built it. Uses ONLY rates notebook A measured on tune --
@@ -69,6 +69,7 @@ from staging_df import _path_exists, in_slice, stage_dataframe, stage_sliced
 # COMMAND ----------
 
 import math
+import re
 
 import numpy as np
 import pandas as pd
@@ -133,6 +134,27 @@ print(f"ladder purity on {LADDER_PATH}, labels from {LABEL_SET} matched nodes ->
 # MAGIC %md ## Helpers
 
 # COMMAND ----------
+
+# Display names (stored columns keep the old names): pure -> homogeneous, healthy -> exact,
+# over-merged -> mixed, split / incomplete -> fragmented, can't tell -> unverifiable.
+_LABEL_RE = [
+    (r"over_merged", "mixed"), (r"over_share", "mixed_share"), (r"over_per_pure", "mixed_per_homogeneous"),
+    (r"^over_", "mixed_"), (r"n_over", "n_mixed"), (r"cant_tell", "unverifiable"), (r"healthy", "exact"),
+    (r"pure", "homogeneous"), (r"^merged", "mixed"), (r"^split", "fragmented"),
+]
+
+
+def _label(df):
+    def name(c):
+        if not isinstance(c, str):
+            return c
+        for a, b in _LABEL_RE:
+            c = re.sub(a, b, c)
+        return c
+    out = df.rename(columns=name)
+    out.index.name, out.columns.name = name(out.index.name), name(out.columns.name)
+    return out
+
 
 _type_short_map = F.create_map(*[F.lit(x) for kv in TYPE_SHORT.items() for x in kv])
 
@@ -544,6 +566,56 @@ component_incomplete = component_incomplete_fn(
 purity_health = purity_health_fn(purity_scores, component_incomplete, spark=spark, write_path=f"{PURITY_PATH}/purity_health")
 coverage_bins = coverage_bins_fn(purity_health, spark=spark, write_path=f"{PURITY_PATH}/coverage_bins_v2")
 judged_bins = judged_bins_fn(purity_health, spark=spark, write_path=f"{PURITY_PATH}/judged_bins")
+
+# P(exact): the same score (nb_sum, log2 size) calibrated on exact (homogeneous and complete) instead of homogeneous,
+# on the same tune components with REFERENCE_LABELLED labelled nodes.
+_calib_exact_path = f"{PURITY_PATH}/fitted_calibration_exact"
+_with_log2 = lambda df: df.withColumn("log2_size", F.log2(F.col("size").cast("double")))
+if _path_exists(_calib_exact_path):
+    calibration_exact = PipelineModel.load(_calib_exact_path)
+else:
+    calibration_exact = Pipeline(stages=[
+        VectorAssembler(inputCols=["nb_sum", "log2_size"], outputCol="cal_x"),
+        LogisticRegression(featuresCol="cal_x", labelCol="label", regParam=LR_REG_PARAM, probabilityCol="cal_prob",
+                           rawPredictionCol="cal_raw", predictionCol="cal_pred"),
+    ]).fit(_with_log2(_reference(purity_health, "tune")).withColumn(
+        "label", ((F.col("label") == 1) & (F.col("incomplete_tune") == 0)).cast("double")))
+    calibration_exact.write().overwrite().save(_calib_exact_path)
+
+
+@stage_dataframe(write_format="parquet")
+def purity_exact_fn(health_df, spark=None, write_path=None):
+    # purity_health + p_exact for every multi-node component.
+    return (
+        calibration_exact.transform(_with_log2(health_df))
+        .withColumn("p_exact", vector_to_array("cal_prob")[1])
+        .drop("cal_x", "cal_raw", "cal_prob", "cal_pred", "log2_size")
+    )
+
+
+@stage_dataframe(write_format="parquet")
+def expected_bins_fn(exact_df, spark=None, write_path=None):
+    # Per (version, p_pure bin): components and summed P(homogeneous) / P(exact) (expected counts on every
+    # component); per split, on judged components (2 and 2+ labelled nodes): count, summed scores, actual counts.
+    score_bin = F.least(F.floor(F.col("p_pure") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).cast("int")
+    aggs = [F.count("*").alias("n_comps"), F.sum("p_pure").alias("e_hom"), F.sum("p_exact").alias("e_exact")]
+    for s in SPLITS:
+        n = F.col(f"n_single_{s}")
+        hom = F.col(f"n_afs_{s}") == 1
+        exact = hom & (F.col(f"incomplete_{s}") == 0)
+        for b, cond in (("2", n == 2), ("2plus", n >= 2)):
+            aggs += [
+                F.sum(cond.cast("long")).alias(f"n_j_{s}_{b}"),
+                F.sum(F.when(cond, F.col("p_pure")).otherwise(0.0)).alias(f"e_hom_{s}_{b}"),
+                F.sum(F.when(cond, F.col("p_exact")).otherwise(0.0)).alias(f"e_exact_{s}_{b}"),
+                F.sum((cond & hom).cast("long")).alias(f"a_hom_{s}_{b}"),
+                F.sum((cond & exact).cast("long")).alias(f"a_exact_{s}_{b}"),
+            ]
+    return exact_df.groupBy("version", score_bin.alias("bin")).agg(*aggs)
+
+
+purity_exact = purity_exact_fn(purity_health, spark=spark, write_path=f"{PURITY_PATH}/purity_exact")
+expected_bins = expected_bins_fn(purity_exact, spark=spark, write_path=f"{PURITY_PATH}/expected_bins")
 class_scale = class_scale_fn(ladder_links, component_scores, spark=spark, write_path=f"{PURITY_PATH}/class_scale")
 
 # COMMAND ----------
@@ -699,37 +771,41 @@ pair_bins = pair_bins_fn(person_rows, spark=spark, write_path=f"{PURITY_PATH}/pa
 # MAGIC
 # MAGIC | column | meaning |
 # MAGIC |---|---|
+# MAGIC | **terms** | **homogeneous**: one Affinity person among the labelled nodes (stored as pure). **exact**: homogeneous and complete, no Affinity person in it has nodes in another component, singletons included (stored as healthy). **mixed**: 2+ Affinity persons (stored as over / over-merged). **fragmented**: spread over 2+ components (stored as split / incomplete). **unverifiable**: fewer than 2 labelled nodes |
+# MAGIC | `p_exact` | the same score calibrated on exact instead of homogeneous (tune, REFERENCE_LABELLED labelled nodes) |
+# MAGIC | `exp_homogeneous`, `exp_mixed`, `exp_exact` | expected on EVERY component: summed p_homogeneous, its complement, summed p_exact, as % of V5's multi-node components |
+# MAGIC | `mean_p_*`, `actual_*` | expected vs actual: mean score vs actual share on judged components (2 / 2+ labelled nodes) |
 # MAGIC | `token` | `link <sources> <type pair>` or `node <source set>:<type>` |
-# MAGIC | `prior` (size bucket) | A: share of judgeable components of that size that are pure |
-# MAGIC | token `rate` | A: share of judgeable components of that size containing the token that are pure (`rate_source`: own cell, or lift fallback) |
+# MAGIC | `prior` (size bucket) | A: share of judgeable components of that size that are homogeneous |
+# MAGIC | token `rate` | A: share of judgeable components of that size containing the token that are homogeneous (`rate_source`: own cell, or lift fallback) |
 # MAGIC | `evidence` | logit(rate) - logit(size prior); tokens without a rate add 0 |
 # MAGIC | `p_raw` | 1 / (1 + e^-nb_sum), nb_sum = logit(size prior) + evidence of the n - 1 picked links and every node |
 # MAGIC | `p_best`, `p_worst` | from logit(size prior) + the strongest single token / the weakest picked link |
-# MAGIC | `p_pure` | calibrated P(pure) from (nb_sum, log2 size) |
-# MAGIC | `auc` | holdout AUC on components with REFERENCE_LABELLED labelled nodes (0.5 = chance); the second table scores the same components against healthy instead of pure |
-# MAGIC | `pure_2+`, `healthy_3-4`, ... (AUC table) | holdout AUC of p_pure on components with that many labelled nodes (2+ = all judged), against pure or healthy; `n_*` = components |
-# MAGIC | `predicted`, `actual` | mean p_pure vs actual share pure, holdout, per 10% band |
-# MAGIC | band rows | share of ALL multi-node components of the version whose p_pure falls in the band (PURITY_BAND_WIDTH wide, 0 to 1) |
+# MAGIC | `p_homogeneous` (stored as `p_pure`) | calibrated P(homogeneous) from (nb_sum, log2 size) |
+# MAGIC | `auc` | holdout AUC on components with REFERENCE_LABELLED labelled nodes (0.5 = chance); the second table scores the same components against exact instead of homogeneous |
+# MAGIC | `homogeneous_2+`, `exact_3-4`, ... (AUC table) | holdout AUC of p_homogeneous on components with that many labelled nodes (2+ = all judged), against homogeneous or exact; `n_*` = components |
+# MAGIC | `predicted`, `actual` | mean p_homogeneous vs actual share homogeneous, holdout, per 10% band |
+# MAGIC | band rows | share of ALL multi-node components of the version whose p_homogeneous falls in the band (PURITY_BAND_WIDTH wide, 0 to 1) |
 # MAGIC | `comps_pct` | kept multi-node components as % of V5's multi-node components |
 # MAGIC | `nodes_pct` | nodes in the kept components as % of the sample's nodes (all are in V5's multi-node components) |
-# MAGIC | `pure_<split>` | % of kept components with REFERENCE_LABELLED labelled nodes that hold one Affinity person |
-# MAGIC | `healthy_<split>` | % of the same components that are pure and complete (no Affinity person of theirs has nodes in another component, singletons included) |
-# MAGIC | `pure` (judged table) | components with 2+ labelled nodes holding one Affinity person, as % of V5's multi-node components |
-# MAGIC | `over_merged` | components with 2+ labelled nodes holding 2+ Affinity persons, as % of V5's multi-node components |
-# MAGIC | `healthy` (judged table) | pure and complete (no Affinity person of theirs has nodes in another component), as % of V5's multi-node components |
-# MAGIC | `cant_tell` | the version's (or kept) multi-node components with fewer than 2 labelled nodes, as % of V5's |
-# MAGIC | `over_share` | over-merged / (pure + over-merged): share of judged components that are over-merged |
-# MAGIC | `healthy_share` | healthy / (pure + over-merged): share of judged components that are healthy |
-# MAGIC | `over_per_pure` | change vs the previous version: over-merged components added per pure component added |
+# MAGIC | `homogeneous_<tune/holdout>` | % of kept components with REFERENCE_LABELLED labelled nodes that hold one Affinity person |
+# MAGIC | `exact_<tune/holdout>` | % of the same components that are homogeneous and complete (no Affinity person of theirs has nodes in another component, singletons included) |
+# MAGIC | `homogeneous` (judged table) | components with 2+ labelled nodes holding one Affinity person, as % of V5's multi-node components |
+# MAGIC | `mixed` | components with 2+ labelled nodes holding 2+ Affinity persons, as % of V5's multi-node components |
+# MAGIC | `exact` (judged table) | homogeneous and complete (no Affinity person of theirs has nodes in another component), as % of V5's multi-node components |
+# MAGIC | `unverifiable` | the version's (or kept) multi-node components with fewer than 2 labelled nodes, as % of V5's |
+# MAGIC | `mixed_share` | mixed / (homogeneous + mixed): share of judged components that are mixed |
+# MAGIC | `exact_share` | exact / (homogeneous + mixed): share of judged components that are exact |
+# MAGIC | `mixed_per_homogeneous` | change vs the previous version: mixed components added per homogeneous component added |
 # MAGIC | population (people) | Affinity persons with 2+ labelled nodes, all of whose components in today's graph are in the sample; the same people for every version |
 # MAGIC | `assembled` | % of the population with all labelled nodes in one multi-node component holding no other Affinity person |
-# MAGIC | `merged` | % of the population with a labelled node in a multi-node component that holds another Affinity person |
-# MAGIC | `split` | % of the population neither assembled nor merged (spread over 2+ components or singletons); assembled + merged + split = 100 |
-# MAGIC | `unlinked` | % of the population with every labelled node a singleton (part of split) |
+# MAGIC | `mixed` | % of the population with a labelled node in a multi-node component that holds another Affinity person |
+# MAGIC | `fragmented` | % of the population neither assembled nor mixed (spread over 2+ components or singletons); assembled + mixed + fragmented = 100 |
+# MAGIC | `unlinked` | % of the population with every labelled node a singleton (part of fragmented) |
 # MAGIC | `precision` | same-person pairs / all labelled-node pairs sharing a multi-node component |
 # MAGIC | `recall` | same-person pairs sharing a multi-node component / all same-person labelled pairs in the sample (fixed) |
 # MAGIC | `f1` | 2 x precision x recall / (precision + recall) |
-# MAGIC | `keep_pct`, `p_pure_min` | curve: top share of the version's own components kept, and the lowest p_pure kept |
+# MAGIC | `keep_pct`, `p_homogeneous_min` | curve: top share of the version's own components kept, and the lowest p_homogeneous kept |
 # MAGIC | `n_links`, `links_pct` | class scale: links of the class in V5 (pairs sharing a key), % of all V5 links |
 # MAGIC | `n_comps`, `comps_pct` (class) | V5 multi-node components holding at least one link of the class, % of all (a component counts under each class it holds) |
 # MAGIC | `n_picked`, `picked_pct` | links of the class the purity model picks in V5 (n - 1 per component), % of all picked |
@@ -739,12 +815,12 @@ pair_bins = pair_bins_fn(person_rows, spark=spark, write_path=f"{PURITY_PATH}/pa
 pd.set_option("display.width", 250)
 
 print("=== component prior per size bucket (A, tune, judgeable components) ===")
-print(size_priors_pd[["size_bucket", "n", "prior"]].round(3).to_string(index=False))
+print(size_priors_pd[["size_bucket", "n", "prior"]].round(3).pipe(_label).to_string(index=False))
 print()
 for _kind in ("link", "node"):
     _r = rates_pd[rates_pd["token"].str.startswith(_kind + " ")]
-    print(f"=== {_kind} rates from notebook A: P(pure | token) per size bucket (tune) ===")
-    print(_r.pivot(index="token", columns="size_bucket", values="rate").round(3).to_string())
+    print(f"=== {_kind} rates from notebook A: P(homogeneous | token) per size bucket (tune) ===")
+    print(_r.pivot(index="token", columns="size_bucket", values="rate").round(3).pipe(_label).to_string())
     print(f"(lift fallback used in {int((_r['rate_source'] == 'lift fallback').sum())} of {len(_r)} cells)")
     print()
 
@@ -770,7 +846,7 @@ _n_ref = _reference(purity_scores, "holdout").groupBy("version").count().toPanda
 _aucs = pd.DataFrame(_rows).pivot(index="version", columns="score", values="auc")
 _aucs["n"] = [int(_n_ref.sum()) if v == "all" else int(_n_ref.get(v, 0)) for v in _aucs.index]
 print(f"=== holdout AUC (holdout components with {REFERENCE_LABELLED} labelled nodes) ===")
-print(_aucs[["n", "p_pure", "p_raw", "p_best", "p_worst"]].round(4).to_string())
+print(_aucs[["n", "p_pure", "p_raw", "p_best", "p_worst"]].round(4).pipe(_label).to_string())
 print()
 _rows = []
 for _p in ("p_pure", "p_raw", "p_best", "p_worst"):
@@ -780,8 +856,8 @@ for _p in ("p_pure", "p_raw", "p_best", "p_worst"):
         _rows.append({"score": _p, "version": _v, "auc": _auc(_g)})
 _aucs_h = pd.DataFrame(_rows).pivot(index="version", columns="score", values="auc")
 _aucs_h["n"] = _aucs["n"]
-print("=== holdout AUC for HEALTHY (pure and complete; same components) ===")
-print(_aucs_h[["n", "p_pure", "p_raw", "p_best", "p_worst"]].round(4).to_string())
+print("=== holdout AUC for EXACT (homogeneous and complete; same components) ===")
+print(_aucs_h[["n", "p_pure", "p_raw", "p_best", "p_worst"]].round(4).pipe(_label).to_string())
 print()
 
 
@@ -809,15 +885,15 @@ for _b, _lo, _hi in [("2+", 2, None)] + [(_LB_NAME[b], lo, hi) for b, lo, hi in 
         _cols[f"{_t}_{_b}"] = {**{v: _auc(g) for v, g in _h.groupby("version")}, "all": _auc(_all)}
 _aucs_j = pd.DataFrame(_cols).reindex(VERSIONS + ["all"])
 _aucs_j.index.name = "version"
-print("=== holdout AUC of p_pure on components with 2+ labelled nodes (and by labelled nodes 2 / 3-4 / 5+): pure, healthy ===")
-print(_aucs_j.round(4).to_string())
+print("=== holdout AUC of p_homogeneous on components with 2+ labelled nodes (and by labelled nodes 2 / 3-4 / 5+): homogeneous, exact ===")
+print(_aucs_j.round(4).pipe(_label).to_string())
 print()
 _h = _hist(purity_scores, "p_pure", "holdout", [])
 _cal = _h.assign(band=_h["bin"] * 10 // N_SCORE_BINS).groupby("band")[["n", "n_pos", "sum_p"]].sum()
 _cal["predicted"] = (_cal["sum_p"] / _cal["n"]).round(3)
 _cal["actual"] = (_cal["n_pos"] / _cal["n"]).round(3)
-print("=== holdout calibration of p_pure, by 10% band ===")
-print(_cal[["n", "predicted", "actual"]].to_string())
+print("=== holdout calibration of p_homogeneous, by 10% band ===")
+print(_cal[["n", "predicted", "actual"]].pipe(_label).to_string())
 print()
 
 _n_bands = int(round(1 / PURITY_BAND_WIDTH))
@@ -833,9 +909,9 @@ _mean = (
         F.avg("p_best").alias("mean_p_best"), F.avg("p_worst").alias("mean_p_worst"),
     ).toPandas().set_index("version").sort_index()
 )
-print("=== predicted purity of ALL multi-node components: % per p_pure band, by version ===")
-print(_dist.to_string())
-print(_mean.round(3).T.to_string())
+print("=== predicted P(homogeneous) of ALL multi-node components: % per p_homogeneous band, by version ===")
+print(_dist.pipe(_label).to_string())
+print(_label(_mean.round(3)).T.to_string())
 print()
 
 _cb = coverage_bins.toPandas()
@@ -861,8 +937,8 @@ def _round1(df):
 
 
 _points = _coverage(_cb.groupby("version")[_cnt].sum())
-print(f"=== whole versions: coverage vs V5 ({_tot_comps:,} multi-node components, {_tot_nodes:,} nodes) and % pure ===")
-print(_round1(_points).to_string())
+print(f"=== whole versions: coverage vs V5 ({_tot_comps:,} multi-node components, {_tot_nodes:,} nodes) and % homogeneous ===")
+print(_round1(_points).pipe(_label).to_string())
 print()
 
 _curves = {}
@@ -874,8 +950,8 @@ for _v in CURVE_VERSIONS:
     _c.insert(1, "p_pure_min", _g["bin"] / N_SCORE_BINS)
     _curves[_v] = _c
     _steps = pd.DataFrame([_c[_c["keep_pct"] >= k].iloc[0] for k in range(CURVE_STEP_PCT, 101, CURVE_STEP_PCT)])
-    print(f"=== V{_v} ranked by p_pure: keep the top components (cut-offs every {CURVE_STEP_PCT}% of V{_v}'s components) ===")
-    print(_round1(_steps).to_string(index=False))
+    print(f"=== V{_v} ranked by p_homogeneous: keep the top components (cut-offs every {CURVE_STEP_PCT}% of V{_v}'s components) ===")
+    print(_round1(_steps).pipe(_label).to_string(index=False))
     print()
 
 if 5 in _curves:
@@ -889,8 +965,8 @@ if 5 in _curves:
                    for k in ("pure", "healthy") for s in ("holdout", "tune") for w in ("Vk", "V5_top")},
             })
     _match = pd.DataFrame(_rows)
-    print("=== V_k vs the top of V5 (by p_pure) at the same coverage ===")
-    print(_match.round(1).to_string(index=False))
+    print("=== V_k vs the top of V5 (by p_homogeneous) at the same coverage ===")
+    print(_match.round(1).pipe(_label).to_string(index=False))
     print()
 
 _cs = class_scale.toPandas()
@@ -901,7 +977,7 @@ _cs = _cs.sort_values("n_links", ascending=False)[
     ["cls", "level", "n_links", "links_pct", "n_comps", "comps_pct", "n_picked", "picked_pct"]
 ]
 print(f"=== link classes in V5: {int(_cs['n_links'].sum()):,} links, {int(_cs['n_picked'].sum()):,} picked, {_tot_comps:,} components ===")
-print(_cs.round(2).to_string(index=False))
+print(_cs.round(2).pipe(_label).to_string(index=False))
 print()
 
 # Trade-off on fixed denominators (section 6). Rows run from the top score bin down; the last row
@@ -951,13 +1027,14 @@ def _tradeoff(v, s):
 _trade = {(v, s): _tradeoff(v, s) for v in VERSIONS for s in SPLITS}
 
 _pop_t = _pop[_pop["version"] == 5].pivot(index="split", columns="inside", values="count").fillna(0).astype(int)
+_pop_t.index.name = "labels"
 _pop_t.columns = ["excluded (a component outside the sample)" if not c else "population" for c in _pop_t.columns]
 print("=== people: Affinity persons with 2+ labelled nodes in the sample ===")
-print(_pop_t.to_string())
-_den = _rec_den.pivot(index="version", columns="split", values="d")
+print(_pop_t.pipe(_label).to_string())
+_den = _rec_den.pivot(index="version", columns="split", values="d").rename_axis(columns="labels")
 if (_den.nunique() > 1).any():
     print("WARNING: same-person pair totals differ across versions (they should not):")
-    print(_den.to_string())
+    print(_den.pipe(_label).to_string())
 print()
 
 _whole = pd.DataFrame(
@@ -965,15 +1042,15 @@ _whole = pd.DataFrame(
      for s in SPLITS for v in VERSIONS]
 )
 print("=== whole versions: scale and people / pairwise quality, same denominators for V1..V5 (%) ===")
-print(_whole.round(1).to_string(index=False))
+print(_whole.round(1).pipe(_label).to_string(index=False))
 print()
 
 for _v in CURVE_VERSIONS:
     for _s in SPLITS:
         _t = _trade[(_v, _s)]
         _steps = pd.DataFrame([_t[_t["keep_pct"] >= k].iloc[0] for k in range(CURVE_STEP_PCT, 101, CURVE_STEP_PCT)])
-        print(f"=== [{_s}] V{_v} ranked by p_pure, rest dissolved into singletons: people and pairs (%) ===")
-        print(_round1(_steps[["keep_pct", "p_pure_min", "comps_pct", "nodes_pct"] + _MEASURES]).to_string(index=False))
+        print(f"=== [{_s}] V{_v} ranked by p_homogeneous, rest dissolved into singletons: people and pairs (%) ===")
+        print(_round1(_steps[["keep_pct", "p_pure_min", "comps_pct", "nodes_pct"] + _MEASURES]).pipe(_label).to_string(index=False))
         print()
 
 if 5 in CURVE_VERSIONS:
@@ -983,13 +1060,13 @@ if 5 in CURVE_VERSIONS:
             _vk = _trade[(_v, _s)].iloc[-1]
             _top = _trade[(5, _s)]
             _at = _top[_top["nodes_pct"] >= _vk["nodes_pct"]].iloc[0]
-            _row = {"split": _s, "version": f"V{_v}", "nodes_pct_Vk": _vk["nodes_pct"], "nodes_pct_V5_top": _at["nodes_pct"]}
+            _row = {"labels": _s, "version": f"V{_v}", "nodes_pct_Vk": _vk["nodes_pct"], "nodes_pct_V5_top": _at["nodes_pct"]}
             for _m in ("assembled", "merged", "split", "precision", "recall"):
                 _row[f"{_m}_Vk"], _row[f"{_m}_V5_top"] = _vk[_m], _at[_m]
             _rows.append(_row)
     _match_people = pd.DataFrame(_rows)
-    print("=== V_k vs the top of V5 (by p_pure) at the same node coverage: people and pairs (%) ===")
-    print(_match_people.round(1).to_string(index=False))
+    print("=== V_k vs the top of V5 (by p_homogeneous) at the same node coverage: people and pairs (%) ===")
+    print(_match_people.round(1).pipe(_label).to_string(index=False))
 
 # Components judged by Affinity, all as % of V5's multi-node components (the fixed denominator).
 _jb = judged_bins.toPandas()
@@ -1031,7 +1108,7 @@ for _s in SPLITS:
         _prev = _w
 _comp_whole = pd.DataFrame(_rows)
 print(f"=== COMPONENTS: whole versions, % of V5's {_tot_comps:,} multi-node components (2+ labelled nodes judged) ===")
-print(_comp_whole.round({c: 2 for c in _COMP_COLS + ["over_per_pure"]}).astype({"n_pure": int, "n_over": int}).to_string(index=False))
+print(_comp_whole.round({c: 2 for c in _COMP_COLS + ["over_per_pure"]}).astype({"n_pure": int, "n_over": int}).pipe(_label).to_string(index=False))
 print()
 
 _rows = []
@@ -1045,16 +1122,16 @@ for _s in SPLITS:
             _row[f"over_share_{_LB_NAME[_b]}"] = _w["over_share"]
         _rows.append(_row)
 _comp_bucket = pd.DataFrame(_rows)
-print("=== COMPONENTS by labelled nodes (2 / 3-4 / 5+): pure and over-merged as % of V5's components, over_share % ===")
-print(_comp_bucket.round(2).to_string(index=False))
+print("=== COMPONENTS by labelled nodes (2 / 3-4 / 5+): homogeneous and mixed as % of V5's components, mixed_share % ===")
+print(_comp_bucket.round(2).pipe(_label).to_string(index=False))
 print()
 
 for _v in CURVE_VERSIONS:
     for _s in SPLITS:
         _t = _ccurve[(_v, _s)]
         _steps = pd.DataFrame([_t[_t["keep_pct"] >= k].iloc[0] for k in range(CURVE_STEP_PCT, 101, CURVE_STEP_PCT)])
-        print(f"=== COMPONENTS [{_s}] V{_v} ranked by p_pure, rest dissolved: % of V5's components ===")
-        print(_steps[["keep_pct", "p_pure_min"] + _COMP_COLS].round(2).to_string(index=False))
+        print(f"=== COMPONENTS [{_s}] V{_v} ranked by p_homogeneous, rest dissolved: % of V5's components ===")
+        print(_steps[["keep_pct", "p_pure_min"] + _COMP_COLS].round(2).pipe(_label).to_string(index=False))
         print()
 
 if 5 in CURVE_VERSIONS:
@@ -1071,8 +1148,8 @@ if 5 in CURVE_VERSIONS:
                     _row[f"{_m}_Vk"], _row[f"{_m}_V5_top"] = _vk[_m], _at[_m]
                 _rows.append(_row)
     _comp_match = pd.DataFrame(_rows)
-    print("=== COMPONENTS: V_k vs the top of V5 (by p_pure) at the same coverage, % of V5's components ===")
-    print(_comp_match.round(2).to_string(index=False))
+    print("=== COMPONENTS: V_k vs the top of V5 (by p_homogeneous) at the same coverage, % of V5's components ===")
+    print(_comp_match.round(2).pipe(_label).to_string(index=False))
     print()
 
     # Same quality, more scale? The largest top of V5 whose share of judged components that are over-merged
@@ -1086,14 +1163,87 @@ if 5 in CURVE_VERSIONS:
                             ("healthy_share", _top["healthy_share"] >= _vk["healthy_share"])):
                 _hit = _top[_ok.fillna(False)]
                 _at = _hit.loc[_hit["comps_pct"].idxmax()] if len(_hit) else None
-                _row = {"labels": _s, "version": f"V{_v}", "quality": _q, "quality_Vk": _vk[_q],
+                _row = {"labels": _s, "version": f"V{_v}", "quality": {"over_share": "mixed_share", "healthy_share": "exact_share"}[_q], "quality_Vk": _vk[_q],
                         "quality_V5_top": _at[_q] if _at is not None else float("nan")}
                 for _m in ("comps_pct", "nodes_pct", "pure", "healthy"):
                     _row[f"{_m}_Vk"], _row[f"{_m}_V5_top"] = _vk[_m], (_at[_m] if _at is not None else float("nan"))
                 _rows.append(_row)
     _comp_scale = pd.DataFrame(_rows)
-    print("=== COMPONENTS: largest top of V5 at least as clean as V_k (over_share <= / healthy_share >=): scale, % of V5's components ===")
-    print(_comp_scale.round(2).to_string(index=False))
+    print("=== COMPONENTS: largest top of V5 at least as clean as V_k (mixed_share <= / exact_share >=): scale, % of V5's components ===")
+    print(_comp_scale.round(2).pipe(_label).to_string(index=False))
+    print()
+
+# Expected on EVERY component (summed P(homogeneous) / P(exact)), % of V5's multi-node components.
+_eb = expected_bins.toPandas()
+
+
+def _exp_curve(v):
+    t = pd.DataFrame(index=_grid)
+    comps = _desc_cum(_eb, v, None, "n_comps")
+    t["keep_pct"] = 100 * comps / comps.iloc[-1]
+    t["p_pure_min"] = t.index / N_SCORE_BINS
+    t["comps_pct"] = 100 * comps / _tot_comps
+    t["nodes_pct"] = 100 * _desc_cum(_cb, v, None, "n_nodes") / _tot_nodes
+    e_hom, e_exact = _desc_cum(_eb, v, None, "e_hom"), _desc_cum(_eb, v, None, "e_exact")
+    t["exp_pure"] = 100 * e_hom / _tot_comps
+    t["exp_over_merged"] = t["comps_pct"] - t["exp_pure"]
+    t["exp_healthy"] = 100 * e_exact / _tot_comps
+    t["mean_p_pure"] = e_hom / comps.where(comps > 0)
+    t["mean_p_exact"] = e_exact / comps.where(comps > 0)
+    return t.reset_index(drop=True)
+
+
+_EXP_COLS = ["comps_pct", "nodes_pct", "exp_pure", "exp_over_merged", "exp_healthy", "mean_p_pure", "mean_p_exact"]
+_ecurve = {v: _exp_curve(v) for v in VERSIONS}
+_rows = [{"version": f"V{v}", **_ecurve[v].iloc[-1][_EXP_COLS].to_dict()} for v in VERSIONS]
+if 5 in CURVE_VERSIONS and 2 in VERSIONS:
+    _top = _ecurve[5]
+    _v2 = _ecurve[2].iloc[-1]
+    _cut_q = _comp_scale[(_comp_scale["labels"] == "tune") & (_comp_scale["version"] == "V2")
+                         & (_comp_scale["quality"] == "mixed_share")]["comps_pct_V5_top"].iloc[0]
+    for _name, _on, _x in (("V5 top, V2's components", "comps_pct", _v2["comps_pct"]),
+                           ("V5 top, V2's mixed share (tune)", "comps_pct", _cut_q)):
+        _hit = _top[_top[_on] >= _x - 1e-9]
+        _rows.append({"version": _name, **(_hit.iloc[0] if len(_hit) else _top.iloc[-1])[_EXP_COLS].to_dict()})
+_exp_whole = pd.DataFrame(_rows)
+print(f"=== EXPECTED on every component (summed scores), % of V5's {_tot_comps:,} multi-node components ===")
+print(_exp_whole.round({c: 2 for c in _EXP_COLS[:5]} | {c: 3 for c in _EXP_COLS[5:]}).pipe(_label).to_string(index=False))
+print()
+for _v in CURVE_VERSIONS:
+    _t = _ecurve[_v]
+    _steps = pd.DataFrame([_t[_t["keep_pct"] >= k].iloc[0] for k in range(CURVE_STEP_PCT, 101, CURVE_STEP_PCT)])
+    print(f"=== EXPECTED: V{_v} ranked by p_homogeneous, rest dissolved, % of V5's components ===")
+    print(_steps[["keep_pct", "p_pure_min"] + _EXP_COLS].round(3).pipe(_label).to_string(index=False))
+    print()
+
+# Do the expected counts track reality? Judged components: mean score vs actual share.
+_rows = []
+for _s in SPLITS:
+    for _v in VERSIONS:
+        _g = _eb[_eb["version"] == _v]
+        for _b, _bn in (("2", "2"), ("2plus", "2+")):
+            _n = _g[f"n_j_{_s}_{_b}"].sum()
+            _rows.append({
+                "labels": _s, "version": f"V{_v}", "labelled": _bn, "n": _n,
+                "mean_p_pure": _g[f"e_hom_{_s}_{_b}"].sum() / _n if _n else float("nan"),
+                "actual_pure": _g[f"a_hom_{_s}_{_b}"].sum() / _n if _n else float("nan"),
+                "mean_p_exact": _g[f"e_exact_{_s}_{_b}"].sum() / _n if _n else float("nan"),
+                "actual_healthy": _g[f"a_exact_{_s}_{_b}"].sum() / _n if _n else float("nan"),
+            })
+_exp_check = pd.DataFrame(_rows)
+print("=== EXPECTED vs ACTUAL on judged components (share of components; calibrated on tune, 2 labelled nodes) ===")
+print(_exp_check.round(3).pipe(_label).to_string(index=False))
+print()
+
+_h = (purity_exact.filter(F.col("n_single_holdout") >= 2)
+      .groupBy("version", F.least(F.floor(F.col("p_exact") * N_SCORE_BINS), F.lit(N_SCORE_BINS - 1)).alias("bin"))
+      .agg(F.count("*").alias("n"), F.sum(((F.col("n_afs_holdout") == 1) & (F.col("incomplete_holdout") == 0))
+                                         .cast("long")).alias("n_pos"))
+      .toPandas())
+_auc_exact = pd.Series({**{v: _auc(g) for v, g in _h.groupby("version")},
+                        "all": _auc(_h.groupby("bin", as_index=False)[["n", "n_pos"]].sum())}, name="auc_p_exact")
+print("=== holdout AUC of p_exact for exact, components with 2+ labelled nodes ===")
+print(_auc_exact.round(4).to_frame().T.pipe(_label).to_string())
 
 # COMMAND ----------
 
@@ -1102,31 +1252,35 @@ if 5 in CURVE_VERSIONS:
 # COMMAND ----------
 
 print("# rates (token x size bucket)")
-print(rates_pd[["token", "size_bucket", "n_judgeable", "rate", "rate_source", "evidence"]].to_csv(index=False))
-print("# predicted purity distribution (% per band, columns = version)")
-print(_dist.to_csv())
+print(rates_pd[["token", "size_bucket", "n_judgeable", "rate", "rate_source", "evidence"]].pipe(_label).to_csv(index=False))
+print("# predicted P(homogeneous) distribution (% per band, columns = version)")
+print(_dist.pipe(_label).to_csv())
 print("# means per version")
-print(_mean.to_csv())
-print("# whole versions: coverage and % pure")
-print(_points.to_csv())
+print(_mean.pipe(_label).to_csv())
+print("# whole versions: coverage and % homogeneous")
+print(_points.pipe(_label).to_csv())
 for _v, _c in _curves.items():
     print(f"# curve V{_v} (one row per score bin, top first)")
-    print(_c.to_csv(index=False))
+    print(_c.pipe(_label).to_csv(index=False))
 print("# link classes in V5")
-print(_cs.to_csv(index=False))
-print("# holdout AUC of p_pure, components with 2+ labelled nodes and by bucket")
-print(_aucs_j.to_csv())
+print(_cs.pipe(_label).to_csv(index=False))
+print("# holdout AUC of p_homogeneous, components with 2+ labelled nodes and by bucket")
+print(_aucs_j.pipe(_label).to_csv())
 print("# COMPONENTS: whole versions, % of V5's multi-node components")
-print(_comp_whole.to_csv(index=False))
+print(_comp_whole.pipe(_label).to_csv(index=False))
 print("# COMPONENTS by labelled nodes, % of V5's multi-node components")
-print(_comp_bucket.to_csv(index=False))
+print(_comp_bucket.pipe(_label).to_csv(index=False))
 if 5 in CURVE_VERSIONS:
     print("# COMPONENTS: V_k vs top of V5 at the same coverage")
-    print(_comp_match.to_csv(index=False))
+    print(_comp_match.pipe(_label).to_csv(index=False))
     print("# COMPONENTS: largest top of V5 at least as clean as V_k")
-    print(_comp_scale.to_csv(index=False))
+    print(_comp_scale.pipe(_label).to_csv(index=False))
+print("# EXPECTED on every component, % of V5's multi-node components")
+print(_exp_whole.pipe(_label).to_csv(index=False))
+print("# EXPECTED vs ACTUAL on judged components")
+print(_exp_check.pipe(_label).to_csv(index=False))
 print("# whole versions: people and pairwise (%)")
-print(_whole.to_csv(index=False))
+print(_whole.pipe(_label).to_csv(index=False))
 if 5 in CURVE_VERSIONS:
     print("# V_k vs top of V5 at the same node coverage: people and pairwise (%)")
-    print(_match_people.to_csv(index=False))
+    print(_match_people.pipe(_label).to_csv(index=False))
