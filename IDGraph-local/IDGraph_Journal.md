@@ -1085,3 +1085,57 @@ Purity notebook sections 5-6 (commits 4ef3fd9, 35d7d25, fdb6a53, 91bbe1b). Numbe
 Tune: V2 69.5 judged, 41.7 homogeneous, 27.8 mixed (net +13.9); V4 95.3 / 48.0 / 47.2 (+0.8); V5 100 / 46.0 / 54.0 (-8.1).
 The "top 85%" is the crossing point, the last score cut-off (0.534) where V5 is as clean as V2. A full cut-off sweep
 plus crossings (as clean as V2; max net) was added to the notebook; numbers follow from the next run.
+
+## 17. V5 cut by P(homogeneous) vs V2, on a component-level split (2026-12-02)
+
+**Question.** As the graph tightens from V5 to V1, components are lost and quality is gained. Does keeping only the top of V5 by P(homogeneous) give more expected homogeneous components than V2?
+
+**Method.**
+- Components are split in half by V5 component (hash of `fit-eval-v1` + component id); V1–V4 inherit the half.
+- Link and node rates and both calibrations are fit on the fit half. Every number below is on the eval half (23.26M V5 components).
+- Expected homogeneous = sum of P(homogeneous) over every component, labelled or not. Expected mixed = sum of (1 − P).
+
+**Calibration on the eval half (judged = 2+ labelled nodes).**
+
+| | predicted homogeneous | actual homogeneous | AUC |
+|---|---|---|---|
+| V2 | 0.527 | 0.511 | 0.615 |
+| V4 | 0.457 | 0.415 | 0.618 |
+| V5 | 0.385 | 0.377 | 0.647 |
+| all, 2 labelled | 0.479 | 0.479 | 0.618 |
+| all, 3+ labelled | 0.426 | 0.356 | 0.662 |
+
+Summing P is fair at 2 labelled nodes. At 3+ it runs about 0.07 high, so expected homogeneous for larger components is a little optimistic.
+
+**Decision table (eval half; counts in millions).**
+
+| option | cut | comps (% V5) | comps | E[homogeneous] | E[mixed] | mean P | x V2 (E[homogeneous]) |
+|---|---|---|---|---|---|---|---|
+| V2 whole | – | 30.2 | 7.01 | 3.93 | 3.09 | 0.560 | 1.00 |
+| **V5, same mean P as V2** | **0.464** | **82.1** | **19.09** | **10.69** | **8.40** | **0.560** | **2.72** |
+| V5, same E[mixed] as V2 | 0.592 | 34.3 | 7.97 | 4.89 | 3.08 | 0.613 | 1.24 |
+| V5, max value c=1 | 0.500 | 69.6 | 16.20 | 9.29 | 6.91 | 0.573 | 2.37 |
+| V5 whole | – | 100 | 23.26 | 12.32 | 10.94 | 0.530 | 3.14 |
+
+**Reading.**
+- At V2's mean P, V5 keeps 82% of its components and gives 2.7x V2's expected homogeneous components. Expected mixed also rises 2.7x, because the homogeneous-to-mixed ratio is held at V2's.
+  - On the 153K kept components that Affinity can judge, 52.5% are homogeneous (V2: 51.1%).
+- With no more expected mixed than V2 (cut 0.592), V5 still gives 1.24x V2's expected homogeneous, from 1.14x the components.
+- Value = E[homogeneous] − c × E[mixed]:
+  - c = 1: best cut 0.50; value 2.38M vs V2's 0.84M.
+  - c = 2 or 3: every option is negative, V2 included. The top P is about 0.62, below the break-even of c/(1+c) = 0.67 or 0.75.
+- Caveat: about 99% of V5 components have fewer than 2 labelled nodes (mostly TTD / ID5_UID / ST). Their P is the model's extrapolation from labelled components of the same size and link classes.
+
+**Where V5 beats V2 on both counts.** V5 has more expected homogeneous components *and* fewer expected mixed ones than V2 only for cut-offs 0.593 to 0.614.
+- The best of these is 0.593: 7.97M components, 4.89M expected homogeneous, 3.08M expected mixed.
+- Every component it keeps is a pair (2.00 nodes per component), so the gain over V2 comes from V5's highest-scoring pairs.
+
+| version (whole, eval) | comps (M) | E[homogeneous] | E[mixed] | mean P | value c=1 |
+|---|---|---|---|---|---|
+| V1 | 1.60 | 0.95 | 0.65 | 0.595 | 0.30 |
+| V2 | 7.01 | 3.93 | 3.09 | 0.560 | 0.84 |
+| V3 | 7.03 | 3.91 | 3.11 | 0.557 | 0.80 |
+| V4 | 8.69 | 4.56 | 4.13 | 0.525 | 0.43 |
+| V5 | 23.26 | 12.32 | 10.94 | 0.530 | 1.37 |
+
+c = how many homogeneous components one mixed component wipes out. A component is worth keeping only if P > c/(1+c).

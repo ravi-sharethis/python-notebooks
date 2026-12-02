@@ -1500,7 +1500,7 @@ _scurve = {v: _split_curve(v) for v in VERSIONS}
 _S_COLS = ["n_comps", "comps_pct", "n_nodes", "nodes_pct", "exp_homogeneous", "exp_mixed", "exp_exact",
            "mean_p_homogeneous"] + [f"value_c{c}" for c in VALUE_COSTS] + ["n_judged", "judged_homogeneous_share"]
 _S_ROUND = {"comps_pct": 2, "nodes_pct": 2, "mean_p_homogeneous": 4, "judged_homogeneous_share": 1, "p_homogeneous_min": 3}
-_s_show = lambda df: df.round(_S_ROUND).round({c: 0 for c in df.columns if c.startswith(("n_", "exp_", "value_"))})
+_s_show = lambda df: df.round(_S_ROUND).round({c: 0 for c in df.columns if c.startswith(("n_", "exp_", "value_")) and not c.endswith("_x_V2")})
 
 _sizes = _sb.groupby(["version", "half"])[["n_comps", "n_j_2plus"]].sum().unstack("half")
 _sizes.columns = [f"{a}_{b}" for a, b in _sizes.columns]
@@ -1582,6 +1582,15 @@ for _name, _w, _theory in _picks:
 _split_decision = pd.DataFrame(_rows)
 print("=== SPLIT: DECISION, V5 at a P(homogeneous) cut-off vs V2 (eval half; x_V2 = ratio to V2) ===")
 print(_s_show(_split_decision).round({"comps_x_V2": 2, "exp_homogeneous_x_V2": 2, "theory_cut": 3}).to_string(index=False))
+_dom = _ne[(_ne["exp_homogeneous"] > _v2["exp_homogeneous"]) & (_ne["exp_mixed"] < _v2["exp_mixed"])]
+if len(_dom):
+    _best = _dom.loc[_dom["exp_homogeneous"].idxmax()]
+    print(f"V5 beats V2 on both (more expected homogeneous AND less expected mixed) for cut-offs "
+          f"{_dom['p_homogeneous_min'].min():.3f} to {_dom['p_homogeneous_min'].max():.3f}; most expected homogeneous "
+          f"at {_best['p_homogeneous_min']:.3f}: {_best['n_comps']:,.0f} comps, {_best['n_nodes'] / _best['n_comps']:.2f} nodes "
+          f"per comp, E[hom] {_best['exp_homogeneous']:,.0f}, E[mixed] {_best['exp_mixed']:,.0f}")
+else:
+    print("No V5 cut-off beats V2 on both expected homogeneous and expected mixed")
 
 # COMMAND ----------
 
