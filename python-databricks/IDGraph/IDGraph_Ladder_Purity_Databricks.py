@@ -1506,6 +1506,9 @@ _sizes = _sb.groupby(["version", "half"])[["n_comps", "n_j_2plus"]].sum().unstac
 _sizes.columns = [f"{a}_{b}" for a, b in _sizes.columns]
 print(f"=== SPLIT: components per half (salt {SPLIT_SALT!r}; labels = all Affinity persons; judged = 2+ labelled nodes) ===")
 print(_sizes.rename(columns=lambda c: c.replace("n_j_2plus", "n_judged")).to_string())
+# Both the sample and the halves keep whole V5 components, so component counts scale linearly to the full graph.
+FULL_X = _sizes.loc[5, ["n_comps_eval", "n_comps_fit"]].sum() / _sizes.loc[5, "n_comps_eval"] * 100 / SAMPLE_PCT
+print(f"full-graph scale: eval-half components x {FULL_X:.3f} (both halves, then / {SAMPLE_PCT}% sample)")
 print(f"(fit-half rates: {len(split_rates_pd)} token x size cells, lift fallback in "
       f"{int((split_rates_pd['rate_source'] == 'lift fallback').sum())}; fit prior over all sizes {SPLIT_GLOBAL_PRIOR:.4f})")
 print()
@@ -1591,6 +1594,208 @@ if len(_dom):
           f"per comp, E[hom] {_best['exp_homogeneous']:,.0f}, E[mixed] {_best['exp_mixed']:,.0f}")
 else:
     print("No V5 cut-off beats V2 on both expected homogeneous and expected mixed")
+print()
+
+_full_rows = [(f"V{v} (whole)", _scurve[v].iloc[-1]) for v in VERSIONS]
+_full_rows += [(r, _split_decision.set_index("row").loc[r]) for r in
+               ("V5 top: same expected mixed as V2", "V5 top: same mean P as V2", "V5 top: max value, c=1")]
+_split_full = pd.DataFrame([{
+    "row": _name, "p_homogeneous_min": _w["p_homogeneous_min"] if "(whole)" not in _name else np.nan,
+    "comps_M": _w["n_comps"] * FULL_X / 1e6, "comps_pct": _w["comps_pct"],
+    "exp_homogeneous_M": _w["exp_homogeneous"] * FULL_X / 1e6, "exp_mixed_M": _w["exp_mixed"] * FULL_X / 1e6,
+    "mean_p_homogeneous": _w["mean_p_homogeneous"]} for _name, _w in _full_rows])
+print(f"=== SPLIT: FULL-GRAPH estimates, millions of components (eval half x {FULL_X:.3f}; comps_pct = % of V5) ===")
+print(_split_full.round({"p_homogeneous_min": 3, "comps_M": 1, "comps_pct": 0, "exp_homogeneous_M": 1, "exp_mixed_M": 1,
+                         "mean_p_homogeneous": 3}).to_string(index=False))
+
+# COMMAND ----------
+
+# MAGIC %md ## SPLIT plots: V5 cut-off curves vs V1-V5 (full-graph estimates: eval half x FULL_X)
+# MAGIC 1. Expected homogeneous vs expected mixed for every V5 cut-off, V1-V5 whole as dots. Shaded box = beats V2
+# MAGIC    on both; dashed line = V2's mean P.
+# MAGIC 2. Expected homogeneous and mixed against the cut-off, V2 as dashed lines; shaded band = cut-offs beating V2.
+# MAGIC 3. Mean P of the kept components against the cut-off, V2's mean P dashed.
+
+# COMMAND ----------
+
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
+
+PLOT_P_MIN = 0.30  # cut-off axis starts here; below it the counts barely change
+_PUR, _ORG, _INK, _MUT, _LAV = "#590094", "#C2410C", "#20262A", "#6B7480", "#F1E7F8"
+_M = 1e6 / FULL_X  # plotted counts are full-graph millions
+_c = _ne.sort_values("p_homogeneous_min")
+_dec = _split_decision.set_index("row")
+_marks = [(_dec.loc[r], lab) for r, lab in [("V5 top: same mean P as V2", "same mean P as V2"),
+                                             ("V5 top: max value, c=1", "max value, c=1")]
+          if r in _dec.index and pd.notna(_dec.loc[r, "p_homogeneous_min"])]
+_band = (_dom["p_homogeneous_min"].min(), _dom["p_homogeneous_min"].max()) if len(_dom) else None
+_v2h, _v2m, _v2p = _v2["exp_homogeneous"] / _M, _v2["exp_mixed"] / _M, _v2["mean_p_homogeneous"]
+
+_fig, _ax = plt.subplots(1, 3, figsize=(22, 6.5))
+
+# 1. E[hom] vs E[mixed]
+_a = _ax[0]
+_xs = _c.sort_values("exp_mixed")
+_xmax = 1.05 * _scurve[5].iloc[-1]["exp_mixed"] / _M
+_ymax = 1.05 * _scurve[5].iloc[-1]["exp_homogeneous"] / _M
+_a.add_patch(Rectangle((0, _v2h), _v2m, _ymax - _v2h, color=_LAV, zorder=0))
+_a.text(0.02 * _xmax, 0.95 * _ymax, "beats V2 on both", color=_PUR, fontweight="bold", va="top")
+_a.plot([0, _xmax], [0, _xmax * _v2h / _v2m], ls="--", color=_MUT, lw=1, label=f"mean P = {_v2p:.3f} (V2)")
+_a.plot([0, *(_xs["exp_mixed"] / _M)], [0, *(_xs["exp_homogeneous"] / _M)], color=_PUR, lw=2, label="V5 kept at P >= cut-off")
+if len(_dom):
+    _d = _dom.sort_values("exp_mixed")
+    _a.plot(_d["exp_mixed"] / _M, _d["exp_homogeneous"] / _M, color=_PUR, lw=6, solid_capstyle="round")
+    _a.scatter([_best["exp_mixed"] / _M], [_best["exp_homogeneous"] / _M], color=_PUR, zorder=5)
+    _a.annotate(f"optimal: cut {_best['p_homogeneous_min']:.3f}\n{_best['exp_homogeneous'] / _M:.2f}M hom. / "
+                f"{_best['exp_mixed'] / _M:.2f}M mixed", (_best["exp_mixed"] / _M, _best["exp_homogeneous"] / _M),
+                xytext=(0.02 * _xmax, 0.62 * _ymax), color=_PUR, arrowprops={"arrowstyle": "-", "color": _PUR})
+for _w, _lab in _marks:
+    _a.scatter([_w["exp_mixed"] / _M], [_w["exp_homogeneous"] / _M], color=_PUR, zorder=5)
+    _a.annotate(f"cut {_w['p_homogeneous_min']:.3f} · {_lab}", (_w["exp_mixed"] / _M, _w["exp_homogeneous"] / _M),
+                xytext=(-8, 8), textcoords="offset points", ha="right", color=_INK)
+_vpts = []  # [x, y, label]; versions within 2% of the axes share one label ("V2, V3")
+for _v in VERSIONS:
+    _w = _scurve[_v].iloc[-1]
+    _x, _y = _w["exp_mixed"] / _M, _w["exp_homogeneous"] / _M
+    _a.scatter([_x], [_y], color=_INK, zorder=6)
+    _near = [p for p in _vpts if abs(p[0] - _x) < 0.02 * _xmax and abs(p[1] - _y) < 0.02 * _ymax]
+    if _near:
+        _near[0][2] += f", V{_v}"
+    else:
+        _vpts.append([_x, _y, f"V{_v}"])
+for _x, _y, _lab in _vpts:
+    _a.annotate(_lab, (_x, _y), xytext=(8, -12), textcoords="offset points", color=_INK)
+_a.set(xlim=(0, _xmax), ylim=(0, _ymax), xlabel="Expected mixed components (M, full graph est.)",
+       ylabel="Expected homogeneous components (M, full graph est.)", title="Every V5 cut-off, against V1-V5")
+_a.legend(loc="lower right", frameon=False)
+
+# 2. E[hom] and E[mixed] by cut-off
+_a = _ax[1]
+_cp = _c[_c["p_homogeneous_min"] >= PLOT_P_MIN]
+_pmax = _cp["p_homogeneous_min"].max() + 0.005
+if _band:
+    _a.axvspan(*_band, color=_LAV, zorder=0)
+_a.plot(_cp["p_homogeneous_min"], _cp["exp_homogeneous"] / _M, color=_PUR, lw=2, label="E[homogeneous], V5 kept")
+_a.plot(_cp["p_homogeneous_min"], _cp["exp_mixed"] / _M, color=_ORG, lw=2, label="E[mixed], V5 kept")
+_a.axhline(_v2h, color=_PUR, ls="--", lw=1.5, label=f"V2 E[homogeneous] {_v2h:.2f}")
+_a.axhline(_v2m, color=_ORG, ls="--", lw=1.5, label=f"V2 E[mixed] {_v2m:.2f}")
+for _w, _lab in _marks:
+    _a.axvline(_w["p_homogeneous_min"], color=_INK, ls=":", lw=1)
+    _a.text(_w["p_homogeneous_min"] + 0.002, 0.97 * _ymax, f"{_w['p_homogeneous_min']:.3f}", va="top", color=_INK)
+_a.set(xlim=(PLOT_P_MIN, _pmax), ylim=(0, _ymax), xlabel="Cut-off: keep V5 components with P(homogeneous) >= this",
+       ylabel="Expected components (M, full graph est.)", title="Expected homogeneous and mixed, by cut-off (shaded: beats V2)")
+_a.legend(loc="center left", frameon=False)
+
+# 3. Mean P by cut-off
+_a = _ax[2]
+if _band:
+    _a.axvspan(*_band, color=_LAV, zorder=0)
+_a.plot(_cp["p_homogeneous_min"], _cp["mean_p_homogeneous"], color=_PUR, lw=2, label="mean P, V5 kept")
+_a.axhline(_v2p, color=_INK, ls="--", lw=1, label=f"V2 mean P {_v2p:.3f}")
+for _w, _lab in _marks:
+    _a.axvline(_w["p_homogeneous_min"], color=_INK, ls=":", lw=1)
+_a.set(xlim=(PLOT_P_MIN, _pmax), xlabel="Cut-off: keep V5 components with P(homogeneous) >= this",
+       ylabel="Mean P of kept components", title="Mean P of what is kept, by cut-off")
+_a.legend(loc="upper left", frameon=False)
+
+for _a in _ax:
+    _a.spines[["top", "right"]].set_visible(False)
+    _a.grid(color="#DCE0E5", lw=0.8)
+    _a.set_axisbelow(True)
+plt.tight_layout()
+plt.show()
+
+# COMMAND ----------
+
+# MAGIC %md ## PERSONS model: does a component hold 0, 1 or 2+ Affinity persons?
+# MAGIC Multinomial logistic regression, one row per component. Label = distinct Affinity persons among its
+# MAGIC single-person labelled nodes (0, 1, 2+). Features = the component's token counts (spanning-tree link
+# MAGIC classes and node tokens, as scored above) + log2 size. Fit on fit-half V5 components (all of them),
+# MAGIC checked on the eval half for every version. Expected counts = summed probabilities.
+
+# COMMAND ----------
+
+from pyspark.ml.functions import array_to_vector
+
+PERSONS_PATH = f"{SPLIT_PATH}/persons_model"
+_PERSONS = ["0", "1", "2plus"]
+_fit5 = split_labels.filter((F.col("version") == 5) & (F.col("half") == "fit"))
+_vocab = sorted(
+    _fit5.select(F.explode(F.map_keys("tokens")).alias("token")).groupBy("token").count()
+    .filter(F.col("count") >= MIN_TOKEN_COMPONENTS).toPandas()["token"]
+)
+print(f"persons model: {len(_vocab)} tokens (in {MIN_TOKEN_COMPONENTS}+ fit-half V5 components) + log2 size")
+
+
+def _persons_features(df):
+    counts = F.array(*[F.coalesce(F.col("tokens")[t], F.lit(0)).cast("double") for t in _vocab])
+    return (
+        df.withColumn("tok_x", array_to_vector(counts))
+        .withColumn("log2_size", F.log2(F.col("size").cast("double")))
+        .withColumn("persons", F.least(F.col("n_afs_all"), F.lit(2)).cast("double"))
+    )
+
+
+if _path_exists(PERSONS_PATH):
+    persons_model = PipelineModel.load(PERSONS_PATH)
+else:
+    persons_model = Pipeline(stages=[
+        VectorAssembler(inputCols=["tok_x", "log2_size"], outputCol="per_x"),
+        LogisticRegression(featuresCol="per_x", labelCol="persons", family="multinomial", regParam=LR_REG_PARAM,
+                           probabilityCol="per_prob", rawPredictionCol="per_raw", predictionCol="per_pred"),
+    ]).fit(_persons_features(_fit5))
+    persons_model.write().overwrite().save(PERSONS_PATH)
+
+
+@stage_dataframe(write_format="parquet")
+def persons_scores_fn(labels_df, spark=None, write_path=None):
+    prob = vector_to_array("per_prob")
+    return persons_model.transform(_persons_features(labels_df)).select(
+        "version", "vcomp", "half", "size", "persons",
+        *[prob[i].alias(f"p_{k}") for i, k in enumerate(_PERSONS)], F.col("per_pred").alias("pred"),
+    )
+
+
+persons_scores = persons_scores_fn(split_labels, spark=spark, write_path=f"{SPLIT_PATH}/persons_scores")
+
+_pg = persons_scores.groupBy("version", "half").agg(
+    F.count("*").alias("n_comps"),
+    *[F.sum(f"p_{k}").alias(f"exp_{k}") for k in _PERSONS],
+    *[F.sum((F.col("persons") == i).cast("long")).alias(f"act_{k}") for i, k in enumerate(_PERSONS)],
+    *[F.sum((F.col("pred") == i).cast("long")).alias(f"pred_{k}") for i, k in enumerate(_PERSONS)],
+    F.sum((F.col("pred") == F.col("persons")).cast("long")).alias("n_correct"),
+).toPandas().sort_values(["half", "version"])
+_pg["accuracy"] = 100 * _pg["n_correct"] / _pg["n_comps"]
+_persons = _pg[_pg["half"] == "eval"].copy()
+for _k in _PERSONS:
+    _persons[f"exp_{_k}_pct"] = 100 * _persons[f"exp_{_k}"] / _persons["n_comps"]
+    _persons[f"act_{_k}_pct"] = 100 * _persons[f"act_{_k}"] / _persons["n_comps"]
+_P_COLS = ["version", "n_comps"] + [f"{a}_{k}_pct" for k in _PERSONS for a in ("exp", "act")] + ["accuracy"]
+print("=== PERSONS: eval half, expected (summed probabilities) vs actual share of components, % of the version's components ===")
+print(_persons[_P_COLS].round(2).to_string(index=False))
+print()
+
+_persons_full = pd.DataFrame({"version": [f"V{v}" for v in _persons["version"]],
+                              "comps_M": _persons["n_comps"].values * FULL_X / 1e6,
+                              **{f"exp_{k}_M": _persons[f"exp_{k}"].values * FULL_X / 1e6 for k in _PERSONS},
+                              **{f"act_{k}_M": _persons[f"act_{k}"].values * FULL_X / 1e6 for k in _PERSONS}})
+print(f"=== PERSONS: FULL-GRAPH estimates, millions of components (eval half x {FULL_X:.3f}) ===")
+print(_persons_full.round(1).to_string(index=False))
+print()
+
+_band = F.least(F.floor(F.col("p_c") * 20), F.lit(19)) / 20
+_rows = []
+for _i, _k in enumerate(_PERSONS):
+    _cb = (persons_scores.filter((F.col("half") == "eval") & (F.col("version") == 5))
+           .withColumn("p_c", F.col(f"p_{_k}")).groupBy(_band.alias("band"))
+           .agg(F.count("*").alias("n"), F.avg("p_c").alias("predicted"),
+                F.avg((F.col("persons") == _i).cast("double")).alias("actual")).toPandas().sort_values("band"))
+    _rows += [{"class": _k, "p_band": f"{b:.2f}-{b + 0.05:.2f}", "n": int(n), "predicted": pr, "actual": ac}
+              for b, n, pr, ac in zip(_cb["band"], _cb["n"], _cb["predicted"], _cb["actual"])]
+_persons_cal = pd.DataFrame(_rows)
+print("=== PERSONS: V5 eval calibration, each class's probability by 0.05 band (predicted vs actual share) ===")
+print(_persons_cal.round(3).to_string(index=False))
 
 # COMMAND ----------
 
@@ -1647,6 +1852,12 @@ print("# SPLIT: V5 cut-off sweep (eval)")
 print(_split_sweep.to_csv(index=False))
 print("# SPLIT: decision table")
 print(_split_decision.to_csv(index=False))
+print(f"# SPLIT: full-graph estimates, millions (eval half x {FULL_X:.4f})")
+print(_split_full.to_csv(index=False))
+print("# PERSONS: eval half, expected vs actual 0 / 1 / 2+ Affinity persons")
+print(_pg.to_csv(index=False))
+print("# PERSONS: V5 eval calibration by band")
+print(_persons_cal.to_csv(index=False))
 for _v in (2, 5):
     print(f"# SPLIT: V{_v} full curve (eval), one row per score bin where the kept set changes")
     print(_scurve[_v].drop_duplicates(subset=["n_comps"]).to_csv(index=False))
