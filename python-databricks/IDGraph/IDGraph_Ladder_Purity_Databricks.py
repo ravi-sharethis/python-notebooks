@@ -1708,94 +1708,98 @@ plt.show()
 
 # COMMAND ----------
 
-# MAGIC %md ## PERSONS model: does a component hold 0, 1 or 2+ Affinity persons?
-# MAGIC Multinomial logistic regression, one row per component. Label = distinct Affinity persons among its
-# MAGIC single-person labelled nodes (0, 1, 2+). Features = the component's token counts (spanning-tree link
-# MAGIC classes and node tokens, as scored above) + log2 size. Fit on fit-half V5 components (all of them),
-# MAGIC checked on the eval half for every version. Expected counts = summed probabilities.
+# MAGIC %md ## STATES model: exact, fragmented, mixed, or both?
+# MAGIC Multinomial logistic regression, one row per component, four states from its labelled nodes:
+# MAGIC **exact** (one Affinity person, none of them has nodes in another component), **fragmented** (one person,
+# MAGIC spread over 2+ components), **mixed** (2+ persons, none spread), **both** (2+ persons, at least one spread).
+# MAGIC Fit on fit-half V5 components with 2+ labelled nodes (the only ones where mixed can be seen); features =
+# MAGIC the component's token counts (spanning-tree link classes and node tokens, as scored above) + log2 size.
+# MAGIC Every component gets the four probabilities; expected counts = summed probabilities.
+# MAGIC P(mixed) = p_mixed + p_both, P(fragmented) = p_fragmented + p_both.
 
 # COMMAND ----------
 
 from pyspark.ml.functions import array_to_vector
 
-PERSONS_PATH = f"{SPLIT_PATH}/persons_model"
-_PERSONS = ["0", "1", "2plus"]
-_fit5 = split_labels.filter((F.col("version") == 5) & (F.col("half") == "fit"))
+STATES_PATH = f"{SPLIT_PATH}/states_model"
+_STATES = ["exact", "fragmented", "mixed", "both"]
+_fit5 = split_labels.filter((F.col("version") == 5) & (F.col("half") == "fit") & (F.col("n_single_all") >= 2))
 _vocab = sorted(
     _fit5.select(F.explode(F.map_keys("tokens")).alias("token")).groupBy("token").count()
     .filter(F.col("count") >= MIN_TOKEN_COMPONENTS).toPandas()["token"]
 )
-print(f"persons model: {len(_vocab)} tokens (in {MIN_TOKEN_COMPONENTS}+ fit-half V5 components) + log2 size")
+print(f"states model: {len(_vocab)} tokens (in {MIN_TOKEN_COMPONENTS}+ fit-half judged V5 components) + log2 size")
 
 
-def _persons_features(df):
+def _states_features(df):
     counts = F.array(*[F.coalesce(F.col("tokens")[t], F.lit(0)).cast("double") for t in _vocab])
+    state = 2 * (F.col("n_afs_all") >= 2).cast("int") + (F.col("incomplete_all") > 0).cast("int")  # 0..3 = _STATES
     return (
         df.withColumn("tok_x", array_to_vector(counts))
         .withColumn("log2_size", F.log2(F.col("size").cast("double")))
-        .withColumn("persons", F.least(F.col("n_afs_all"), F.lit(2)).cast("double"))
+        .withColumn("state", state.cast("double"))
     )
 
 
-if _path_exists(PERSONS_PATH):
-    persons_model = PipelineModel.load(PERSONS_PATH)
+if _path_exists(STATES_PATH):
+    states_model = PipelineModel.load(STATES_PATH)
 else:
-    persons_model = Pipeline(stages=[
-        VectorAssembler(inputCols=["tok_x", "log2_size"], outputCol="per_x"),
-        LogisticRegression(featuresCol="per_x", labelCol="persons", family="multinomial", regParam=LR_REG_PARAM,
-                           probabilityCol="per_prob", rawPredictionCol="per_raw", predictionCol="per_pred"),
-    ]).fit(_persons_features(_fit5))
-    persons_model.write().overwrite().save(PERSONS_PATH)
+    states_model = Pipeline(stages=[
+        VectorAssembler(inputCols=["tok_x", "log2_size"], outputCol="st_x"),
+        LogisticRegression(featuresCol="st_x", labelCol="state", family="multinomial", regParam=LR_REG_PARAM,
+                           probabilityCol="st_prob", rawPredictionCol="st_raw", predictionCol="st_pred"),
+    ]).fit(_states_features(_fit5))
+    states_model.write().overwrite().save(STATES_PATH)
 
 
 @stage_dataframe(write_format="parquet")
-def persons_scores_fn(labels_df, spark=None, write_path=None):
-    prob = vector_to_array("per_prob")
-    return persons_model.transform(_persons_features(labels_df)).select(
-        "version", "vcomp", "half", "size", "persons",
-        *[prob[i].alias(f"p_{k}") for i, k in enumerate(_PERSONS)], F.col("per_pred").alias("pred"),
+def states_scores_fn(labels_df, spark=None, write_path=None):
+    # state is only meaningful where n_single_all >= 2 (judged).
+    prob = vector_to_array("st_prob")
+    return states_model.transform(_states_features(labels_df)).select(
+        "version", "vcomp", "half", "size", "n_single_all", "state",
+        *[prob[i].alias(f"p_{k}") for i, k in enumerate(_STATES)],
     )
 
 
-persons_scores = persons_scores_fn(split_labels, spark=spark, write_path=f"{SPLIT_PATH}/persons_scores")
+states_scores = states_scores_fn(split_labels, spark=spark, write_path=f"{SPLIT_PATH}/states_scores")
 
-_pg = persons_scores.groupBy("version", "half").agg(
+_judged = F.col("n_single_all") >= 2
+_sg = states_scores.filter(F.col("half") == "eval").groupBy("version").agg(
     F.count("*").alias("n_comps"),
-    *[F.sum(f"p_{k}").alias(f"exp_{k}") for k in _PERSONS],
-    *[F.sum((F.col("persons") == i).cast("long")).alias(f"act_{k}") for i, k in enumerate(_PERSONS)],
-    *[F.sum((F.col("pred") == i).cast("long")).alias(f"pred_{k}") for i, k in enumerate(_PERSONS)],
-    F.sum((F.col("pred") == F.col("persons")).cast("long")).alias("n_correct"),
-).toPandas().sort_values(["half", "version"])
-_pg["accuracy"] = 100 * _pg["n_correct"] / _pg["n_comps"]
-_persons = _pg[_pg["half"] == "eval"].copy()
-for _k in _PERSONS:
-    _persons[f"exp_{_k}_pct"] = 100 * _persons[f"exp_{_k}"] / _persons["n_comps"]
-    _persons[f"act_{_k}_pct"] = 100 * _persons[f"act_{_k}"] / _persons["n_comps"]
-_P_COLS = ["version", "n_comps"] + [f"{a}_{k}_pct" for k in _PERSONS for a in ("exp", "act")] + ["accuracy"]
-print("=== PERSONS: eval half, expected (summed probabilities) vs actual share of components, % of the version's components ===")
-print(_persons[_P_COLS].round(2).to_string(index=False))
+    *[F.sum(f"p_{k}").alias(f"exp_{k}") for k in _STATES],
+    F.sum(_judged.cast("long")).alias("n_judged"),
+    *[F.sum(F.when(_judged, F.col(f"p_{k}")).otherwise(0.0)).alias(f"jexp_{k}") for k in _STATES],
+    *[F.sum((_judged & (F.col("state") == i)).cast("long")).alias(f"jact_{k}") for i, k in enumerate(_STATES)],
+).toPandas().sort_values("version")
+
+_states_check = pd.DataFrame({"version": [f"V{v}" for v in _sg["version"]], "n_judged": _sg["n_judged"].values,
+                              **{f"{c}_{k}": 100 * _sg[f"j{c}_{k}"].values / _sg["n_judged"].values
+                                 for k in _STATES for c in ("exp", "act")}})
+print("=== STATES: eval half, judged components (2+ labelled): predicted vs actual share, % of judged ===")
+print(_states_check.round(1).to_string(index=False))
 print()
 
-_persons_full = pd.DataFrame({"version": [f"V{v}" for v in _persons["version"]],
-                              "comps_M": _persons["n_comps"].values * FULL_X / 1e6,
-                              **{f"exp_{k}_M": _persons[f"exp_{k}"].values * FULL_X / 1e6 for k in _PERSONS},
-                              **{f"act_{k}_M": _persons[f"act_{k}"].values * FULL_X / 1e6 for k in _PERSONS}})
-print(f"=== PERSONS: FULL-GRAPH estimates, millions of components (eval half x {FULL_X:.3f}) ===")
-print(_persons_full.round(1).to_string(index=False))
+_states_full = pd.DataFrame({"version": [f"V{v}" for v in _sg["version"]],
+                             "comps_M": _sg["n_comps"].values * FULL_X / 1e6,
+                             **{f"exp_{k}_M": _sg[f"exp_{k}"].values * FULL_X / 1e6 for k in _STATES},
+                             **{f"exp_{k}_pct": 100 * _sg[f"exp_{k}"].values / _sg["n_comps"].values for k in _STATES}})
+print(f"=== STATES: every component, expected counts, FULL-GRAPH millions (eval half x {FULL_X:.3f}) and % of the version ===")
+print(_states_full.round(1).to_string(index=False))
 print()
 
 _band = F.least(F.floor(F.col("p_c") * 20), F.lit(19)) / 20
 _rows = []
-for _i, _k in enumerate(_PERSONS):
-    _cb = (persons_scores.filter((F.col("half") == "eval") & (F.col("version") == 5))
+for _i, _k in enumerate(_STATES):
+    _cb = (states_scores.filter((F.col("half") == "eval") & (F.col("version") == 5) & _judged)
            .withColumn("p_c", F.col(f"p_{_k}")).groupBy(_band.alias("band"))
            .agg(F.count("*").alias("n"), F.avg("p_c").alias("predicted"),
-                F.avg((F.col("persons") == _i).cast("double")).alias("actual")).toPandas().sort_values("band"))
-    _rows += [{"class": _k, "p_band": f"{b:.2f}-{b + 0.05:.2f}", "n": int(n), "predicted": pr, "actual": ac}
+                F.avg((F.col("state") == _i).cast("double")).alias("actual")).toPandas().sort_values("band"))
+    _rows += [{"state": _k, "p_band": f"{b:.2f}-{b + 0.05:.2f}", "n": int(n), "predicted": pr, "actual": ac}
               for b, n, pr, ac in zip(_cb["band"], _cb["n"], _cb["predicted"], _cb["actual"])]
-_persons_cal = pd.DataFrame(_rows)
-print("=== PERSONS: V5 eval calibration, each class's probability by 0.05 band (predicted vs actual share) ===")
-print(_persons_cal.round(3).to_string(index=False))
+_states_cal = pd.DataFrame(_rows)
+print("=== STATES: V5 eval judged components, each state's probability by 0.05 band (predicted vs actual share) ===")
+print(_states_cal.round(3).to_string(index=False))
 
 # COMMAND ----------
 
@@ -1854,10 +1858,12 @@ print("# SPLIT: decision table")
 print(_split_decision.to_csv(index=False))
 print(f"# SPLIT: full-graph estimates, millions (eval half x {FULL_X:.4f})")
 print(_split_full.to_csv(index=False))
-print("# PERSONS: eval half, expected vs actual 0 / 1 / 2+ Affinity persons")
-print(_pg.to_csv(index=False))
-print("# PERSONS: V5 eval calibration by band")
-print(_persons_cal.to_csv(index=False))
+print("# STATES: eval judged, predicted vs actual share")
+print(_states_check.to_csv(index=False))
+print("# STATES: every component, expected counts (full-graph millions)")
+print(_states_full.to_csv(index=False))
+print("# STATES: V5 eval calibration by band")
+print(_states_cal.to_csv(index=False))
 for _v in (2, 5):
     print(f"# SPLIT: V{_v} full curve (eval), one row per score bin where the kept set changes")
     print(_scurve[_v].drop_duplicates(subset=["n_comps"]).to_csv(index=False))
