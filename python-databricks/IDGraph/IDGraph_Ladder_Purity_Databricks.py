@@ -1801,6 +1801,32 @@ _states_cal = pd.DataFrame(_rows)
 print("=== STATES: V5 eval judged components, each state's probability by 0.05 band (predicted vs actual share) ===")
 print(_states_cal.round(3).to_string(index=False))
 
+# Stacked bars: expected components per state, full-graph millions (same as the slide).
+_SCOL = ["#590094", "#B48FD9", "#F2A65A", "#C2410C"]
+_fig, _a = plt.subplots(figsize=(11, 4.5))
+_left = np.zeros(len(_states_full))
+_ys = np.arange(len(_states_full))[::-1]
+for _k, _col in zip(_STATES, _SCOL):
+    _w = _states_full[f"exp_{_k}_M"].values
+    _a.barh(_ys, _w, left=_left, color=_col, edgecolor="white", linewidth=2, label=_k)
+    for _y, _x0, _wi in zip(_ys, _left, _w):
+        if _wi >= 0.08 * _states_full["comps_M"].max():
+            _a.text(_x0 + _wi / 2, _y, f"{_wi:.0f}", ha="center", va="center",
+                    color="white" if _col in ("#590094", "#C2410C") else "#20262A")
+    _left += _w
+for _y, _c in zip(_ys, _states_full["comps_M"]):
+    _a.text(_c * 1.01, _y, f"{_c:.1f}M", va="center", color="#4A535F")
+_a.set_yticks(_ys, _states_full["version"])
+_a.set_xlim(0, 1.15 * _states_full["comps_M"].max())
+_a.set_xlabel("Expected components (M, full graph est.)")
+_a.set_title("What each version is made of: exact / fragmented / mixed / both", pad=30)
+_a.legend(loc="upper center", bbox_to_anchor=(0.5, 1.12), ncol=4, frameon=False)
+_a.spines[["top", "right"]].set_visible(False)
+_a.grid(axis="x", color="#DCE0E5", lw=0.8)
+_a.set_axisbelow(True)
+plt.tight_layout()
+plt.show()
+
 # COMMAND ----------
 
 # MAGIC %md ## Full tables as CSV (paste back to save locally)
