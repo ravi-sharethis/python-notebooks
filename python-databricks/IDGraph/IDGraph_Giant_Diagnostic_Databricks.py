@@ -196,7 +196,9 @@ giant_nodes = giant_nodes_fn(result, spark=spark, write_path=f"{OUT_PATH}/giant_
 _parts = [memberships_one_fn(v, k, MAX_FANOUT, spark=spark, write_path=f"{OUT_PATH}/memberships_{v}") for v, k in VIA_KEY_COLS]
 key_stats = key_stats_fn(_parts, spark=spark, write_path=f"{OUT_PATH}/key_stats")
 node_stats = node_stats_fn(_parts, spark=spark, write_path=f"{OUT_PATH}/node_stats")
-memberships = memberships_fn(_parts, key_stats, node_stats, giant_nodes, spark=spark, write_path=f"{OUT_PATH}/memberships")
+# The giant= partition folders read back as the strings "true"/"false"; cast back to boolean.
+memberships = memberships_fn(_parts, key_stats, node_stats, giant_nodes, spark=spark, write_path=f"{OUT_PATH}/memberships"
+                             ).withColumn("giant", F.col("giant").cast("boolean"))
 
 
 # One row per key and one per node, staged once: every table below reads these instead of re-scanning memberships.
@@ -226,8 +228,9 @@ def _per_source(nodes_df, flag):
     return _union(parts)
 
 
-keys = keys_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/keys")
-nodes = nodes_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/nodes")
+# Cast again: tables staged before this fix hold giant as a string.
+keys = keys_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/keys").withColumn("giant", F.col("giant").cast("boolean"))
+nodes = nodes_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/nodes").withColumn("giant", F.col("giant").cast("boolean"))
 
 # COMMAND ----------
 
