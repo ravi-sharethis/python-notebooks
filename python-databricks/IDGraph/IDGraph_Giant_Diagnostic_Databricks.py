@@ -79,7 +79,8 @@ TOP_HUBS = 20
 OLD_RESULT_PATH = "s3://data-science-research/ravi/IDGraph4/cc_output/result"
 OLD_MAX_FANOUT = 32
 
-# Node types counted per key for the conditions below: column n_<name> = nodes of these types in the key.
+# Node types counted per key (section 3 tables, and the conditions below): column n_<name> = nodes of these types
+# in the key. IDFA / AAID are counted for the tables only: their counts show no giant-vs-rest difference.
 COUNT_TYPES = {"TTD": ["TTD"], "ST": ["ST"], "IDFA": ["HARDWARE_IDFA"], "AAID": ["HARDWARE_ANDROID_AD_ID"]}
 # Each condition keeps the memberships where it is true (columns: see memberships_fn, plus n_<name>). RULES are
 # what gets run: each costs one connected-components run on the giant. Here one run with every condition applied
@@ -95,10 +96,8 @@ CONDITIONS = {
     ),
     # id5 and tapad nodes are always in 1 key, so this only bites liid: a node in 2+ liid keys loses all of them.
     "liid node in < 2 keys": (F.col("source") != "liid") | (F.col("node_keys") < 2),
-    "IDFA < 2 per key": F.col("n_IDFA") < 2,
-    "AAID < 2 per key": F.col("n_AAID") < 2,
     "TTD < 4 per key": F.col("n_TTD") < 4,
-    "ST < 3 per key": F.col("n_ST") < 3,
+    "ST < 2 per key": F.col("n_ST") < 2,
     "id5 key: TTD < 2": (F.col("source") != "id5") | (F.col("n_TTD") < 2),
 }
 RULES = {"all rules": functools.reduce(lambda a, b: a & b, CONDITIONS.values())}
@@ -297,8 +296,9 @@ _show(_key_table("n_types", [1, 2, 3, 4]).round(1), "keys by distinct node types
 
 # Per-type counts behind the TTD / ST / IDFA / AAID conditions.
 _keys_tc = keys.join(type_counts, on=["source", "key"])
-for _n in COUNT_TYPES:
-    _show(_key_table(f"n_{_n}", [0, 1, 2, 3, 4], _keys_tc).round(1), f"keys by {_n} nodes in the key")
+_type_tables = {_n: _key_table(f"n_{_n}", [0, 1, 2, 3, 4], _keys_tc).round(1) for _n in COUNT_TYPES}
+for _n, _t in _type_tables.items():
+    _show(_t, f"keys by {_n} nodes in the key")
 
 # COMMAND ----------
 
@@ -481,7 +481,8 @@ if OLD_RESULT_PATH:
 
 # COMMAND ----------
 
-_csv = [("giant_types", _types), ("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)]
+_csv = ([("giant_types", _types)] + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
+        + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)])
 if OLD_RESULT_PATH:
     _csv += [("old_giant_types", _ot_out.reset_index()), ("old_giant_node_keys", _od)]
 for _name, _df in _csv:

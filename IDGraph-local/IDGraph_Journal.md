@@ -1197,14 +1197,21 @@ Each rule drops links: a dropped key no longer joins its nodes. A node becomes a
 
 | # | rule | what it drops | why (from the findings above) |
 |---|---|---|---|
-| 1 | any type < 4 per key | keys with 4+ nodes of one type | one person rarely has 4+ devices or IDs of one type; giant keys skew to more same-type nodes (tapad 5-8 of one type: 38% of giant keys vs 28% of the rest) |
-| 2 | HEM < 4 per key | keys with 4+ hashed emails | one person with 4+ emails is suspect; tapad keys with 4-8 HEMs are 32% in the giant vs 19% with none. Only affects tapad (id5 has no HEMs, liid at most 1) |
-| 3 | key size: tapad < 8, id5 < 12 | tapad keys of 8+ nodes, id5 keys of 12+ | bigger keys are more often in the giant (id5 7% -> 31%, tapad 8% -> 38%). liid left at the build cap of 16: its keys are 57-70% in the giant at every size, so size is not what drives liid |
-| 4 | liid node in < 2 keys | all liid links of a node in 2+ liid keys | id5 and tapad nodes are always in 1 key; liid is the exception (27% of the giant's liid nodes in 2+ keys) and every top-20 hub is a MAID in 7-9 liid keys. Strict on purpose: no partial keep |
-| 5 | IDFA < 2 per key, AAID < 2 per key | keys with 2+ IDFAs, or 2+ Android ad IDs (AAID) | the top hubs are all MAIDs; one person rarely has two iPhones or two Androids. Counted separately so one iPhone + one Android stays allowed |
-| 6 | TTD < 4 per key | keys with 4+ TTD nodes | TTD is 35.9% of the giant vs 16.4% of the rest (2.2x) |
-| 7 | ST < 3 per key | keys with 3+ ST nodes | ST is 4.1% of the giant vs 1.3% of the rest (3x) |
-| 8 | id5 key: TTD < 2 | id5 keys with 2+ TTD nodes | id5 keys with 2 node types are 37.6% in the giant vs 4.7% for 1 type; the second type is likely TTD (not yet checked) |
+| 1 | any type < 4 per key | keys with 4+ nodes of one type | giant keys skew to more same-type nodes (tapad 5-8 of one type: 38% of giant keys vs 28% of the rest); in section 6, 60-100% of the keys that bridged the 32/10 giant's core and fell-off part had 9+ nodes of one type (core-only keys: 4-16%) |
+| 2 | HEM < 4 per key | keys with 4+ hashed emails | tapad keys with 4-8 HEMs are 32% in the giant vs 19% with none; 42% of tapad bridges in section 6 had 4-8 HEMs (core-only: 16%). Only affects tapad (id5 has no HEMs, liid at most 1) |
+| 3 | key size: tapad < 8, id5 < 12 | tapad keys of 8+ nodes, id5 keys of 12+ | bigger keys are more often in the giant (id5 7% -> 31%, tapad 8% -> 38%). liid left at the build cap of 16: its keys are 57-70% in the giant at every size |
+| 4 | liid node in < 2 keys | all liid links of a node in 2+ liid keys | id5 and tapad nodes are always in 1 key; 27% of the giant's liid nodes are in 2+ liid keys (rest: 15%); every top-20 hub is a MAID in 7-9 liid keys; 43% of the 32/10 core's liid nodes vs 20% of the fell-off part. Strict on purpose: no partial keep |
+| 5 | TTD < 4 per key | keys with 4+ TTD nodes | liid keys with 4+ TTD: 69% in the giant vs 45-56% with 1-3. Little effect on tapad (4+ no worse than 2-3) |
+| 6 | ST < 2 per key | keys with 2+ ST nodes | tapad keys with 2+ ST: 55-58% in the giant vs 47% with 1 and 21% with none (tapad baseline 24%); liid 2-3 ST: 66-70% vs 57% |
+| 7 | id5 key: TTD < 2 | id5 keys with 2+ TTD nodes | TTD is the second type in mixed id5 keys (confirmed: 1-type keys = 0-TTD keys). id5 keys with 0 TTD: 4.7% in the giant, 1: 35%, 2+: 43-47% (id5 baseline 14%). Drops 25% of the giant's id5 keys and 5% of the rest |
+
+**Per-type counts per key (section 3, giant vs rest).** Baseline share of keys in the giant: id5 14%, liid 58%, tapad 24%.
+- TTD and ST: having any is what marks a key; the big jump is 0 -> 1 (tapad TTD 9% -> 29%, tapad ST 21% -> 47%, id5 TTD 4.7% -> 35%). More beyond 1 adds less.
+- IDFA and Android ad ID (AAID): no signal. Keys with 0, 1, 2 or 4+ of either are in the giant at the same rate (liid ~58%, tapad 19-27%).
+
+**Dropped: IDFA < 2 and AAID < 2 per key.** No giant-vs-rest difference by count, yet they would cut 20-25% of all tapad keys, inside and outside the giant.
+
+**Changed: ST < 3 -> ST < 2.** Keys with 3+ ST are 0.3% of the giant's tapad keys, so < 3 did almost nothing.
 
 **Dropped: "node in all 3 sources drops liid".** Proposed from reasoning only (a node in all three sources joins three groups). Not backed by data: the diagnostic never compared giant vs rest by sources per node, and a node confirmed by three sources is arguably better validated, not worse.
 
