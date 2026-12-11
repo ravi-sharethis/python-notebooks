@@ -38,6 +38,7 @@ spark.conf.set("spark.databricks.delta.optimizeWrite.enabled", "true")
 
 # COMMAND ----------
 
+import functools
 import os
 import sys
 
@@ -46,6 +47,7 @@ import sys
 sys.path.append(os.path.abspath(".."))
 
 from graphframes import GraphFrame
+from pyspark.sql import Window
 from pyspark.sql import functions as F
 from staging_df import _path_exists, stage_dataframe
 
@@ -78,20 +80,24 @@ TOP_HUBS = 20
 OLD_RESULT_PATH = "s3://data-science-research/ravi/IDGraph4/cc_output/result"
 OLD_MAX_FANOUT = 32
 
-# Each rule keeps the memberships where its condition is true (columns: see memberships_fn). Each costs one
-# connected-components run on the giant -- comment out rules you don't need.
-RULES = {
-    "as built": F.lit(True),
-    "any type <= 2 per key": F.col("max_same_type") <= 2,
-    "any type <= 3 per key": F.col("max_same_type") <= 3,
-    "any type <= 4 per key": F.col("max_same_type") <= 4,
-    "HEM <= 1 per key": F.col("n_hem") <= 1,
-    "HEM <= 2 per key": F.col("n_hem") <= 2,
-    "node in <= 2 keys per source": F.col("node_keys") <= 2,
-    "node in <= 4 keys per source": F.col("node_keys") <= 4,
-    "tapad keys <= 8 nodes": (F.col("source") != "tapad") | (F.col("n_distinct") <= 8),
-    "no TTD links": F.col("type") != "TTD",
+# Node types counted per key for the conditions below (columns n_<type>).
+COUNT_TYPES = ["TTD", "ST"]
+# Each condition keeps the memberships where it is true (columns: see memberships_fn, plus n_<type> and key_rank =
+# 1 for a node's smallest key in a source). RULES are what gets run: each costs one connected-components run on
+# the giant. Here one run with every condition applied together.
+CONDITIONS = {
+    "any type < 4 per key": F.col("max_same_type") < 4,
+    "HEM < 4 per key": F.col("n_hem") < 4,
+    "key size: tapad < 8, liid < 10, id5 < 12": (
+        ((F.col("source") == "tapad") & (F.col("n_distinct") < 8))
+        | ((F.col("source") == "liid") & (F.col("n_distinct") < 10))
+        | ((F.col("source") == "id5") & (F.col("n_distinct") < 12))
+    ),
+    "node keeps its smallest key per source": F.col("key_rank") == 1,
+    "TTD < 4 per key": F.col("n_TTD") < 4,
+    "ST < 4 per key": F.col("n_ST") < 4,
 }
+RULES = {"all rules": functools.reduce(lambda a, b: a & b, CONDITIONS.values())}
 
 _inputs = [RESULT_PATH] + ([OLD_RESULT_PATH] if OLD_RESULT_PATH else []) + [f"{BUILD_OUTPUT_PATH}/{v}_{t}" for v, _ in VIA_KEY_COLS for t in ("filtered_base", "fanout")]
 _missing = [p for p in _inputs if not _path_exists(p)]
@@ -205,8 +211,8 @@ memberships = memberships_fn(_parts, key_stats, node_stats, giant_nodes, spark=s
 @stage_dataframe(write_format="parquet")
 def keys_fn(memb_df, spark=None, write_path=None):
     return memb_df.groupBy("source", "key", "giant").agg(
-        F.first("n_distinct").alias("n_distinct"), F.first("max_same_type").alias("max_same_type"),
-        F.first("n_hem").alias("n_hem"), F.first("n_types").alias("n_types"))
+        F.max("n_distinct").alias("n_distinct"), F.max("max_same_type").alias("max_same_type"),
+        F.max("n_hem").alias("n_hem"), F.max("n_types").alias("n_types"))
 
 
 def _node_table(memb_df, flag):
@@ -327,12 +333,34 @@ def rest_hits_fn(memb_df, spark=None, write_path=None):
         *[F.max((~c).cast("int")).alias(f"hit_{_slug(n)}") for n, c in RULES.items()])
 
 
+@stage_dataframe(write_format="parquet")
+def type_counts_fn(memb_df, spark=None, write_path=None):
+    # Per key: nodes of each COUNT_TYPES type.
+    return memb_df.groupBy("source", "key").agg(
+        *[F.sum((F.col("type") == t).cast("int")).alias(f"n_{t}") for t in COUNT_TYPES])
+
+
+@stage_dataframe(write_format="parquet")
+def key_rank_fn(memb_df, spark=None, write_path=None):
+    # Nodes in 2+ keys of a source: rank their keys smallest first (ties by key). Everyone else is rank 1.
+    w = Window.partitionBy("source", "node_id").orderBy("n_distinct", "key")
+    return memb_df.filter(F.col("node_keys") >= 2).select("source", "node_id", "key", F.row_number().over(w).alias("key_rank"))
+
+
+_memb_rules = memberships
 if RULES:
-    _hits = rest_hits_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/rules/rest_hits_" + "_".join(map(_slug, RULES)))
+    if COUNT_TYPES:
+        _tc = type_counts_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/type_counts_" + "_".join(COUNT_TYPES))
+        _memb_rules = _memb_rules.join(_tc, on=["source", "key"])
+    _kr = key_rank_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/key_rank")
+    _memb_rules = _memb_rules.join(_kr, on=["source", "node_id", "key"], how="left").fillna(1, subset=["key_rank"])
+
+if RULES:
+    _hits = rest_hits_fn(_memb_rules, spark=spark, write_path=f"{OUT_PATH}/rules/rest_hits_" + "_".join(map(_slug, RULES)))
     _hit_counts = _hits.agg(F.count("*").alias("n"), *[F.sum(f"hit_{_slug(n)}").alias(n) for n in RULES]).toPandas().iloc[0]
 _rows = []
 for _name, _cond in RULES.items():
-    _cc = rule_cc_fn(memberships, giant_nodes, _cond, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/cc")
+    _cc = rule_cc_fn(_memb_rules, giant_nodes, _cond, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/cc")
     _sz = rule_sizes_fn(_cc, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/sizes")
     _s = _sz.agg(
         F.max("size").alias("largest"),
@@ -374,7 +402,7 @@ def old_giant_parts_fn(parts, old_giant_df, giant_df, spark=None, write_path=Non
 @stage_dataframe(write_format="parquet")
 def old_key_stats_fn(m, spark=None, write_path=None):
     per_key = m.groupBy("source", "key").agg(
-        F.first("n_distinct").alias("n_distinct"),
+        F.max("n_distinct").alias("n_distinct"),
         F.when(F.min(F.col("core").cast("int")) == 1, "core only")
         .when(F.max(F.col("core").cast("int")) == 0, "fell off only").otherwise("spans both").alias("key_part"))
     per_type = m.groupBy("source", "key", "type").agg(F.count("*").alias("n")).groupBy("source", "key").agg(
