@@ -47,7 +47,6 @@ import sys
 sys.path.append(os.path.abspath(".."))
 
 from graphframes import GraphFrame
-from pyspark.sql import Window
 from pyspark.sql import functions as F
 from staging_df import _path_exists, stage_dataframe
 
@@ -80,22 +79,27 @@ TOP_HUBS = 20
 OLD_RESULT_PATH = "s3://data-science-research/ravi/IDGraph4/cc_output/result"
 OLD_MAX_FANOUT = 32
 
-# Node types counted per key for the conditions below (columns n_<type>).
-COUNT_TYPES = ["TTD", "ST"]
-# Each condition keeps the memberships where it is true (columns: see memberships_fn, plus n_<type> and key_rank =
-# 1 for a node's smallest key in a source). RULES are what gets run: each costs one connected-components run on
-# the giant. Here one run with every condition applied together.
+# Node types counted per key for the conditions below: column n_<name> = nodes of these types in the key.
+COUNT_TYPES = {"TTD": ["TTD"], "ST": ["ST"], "IDFA": ["HARDWARE_IDFA"], "AAID": ["HARDWARE_ANDROID_AD_ID"]}
+# Each condition keeps the memberships where it is true (columns: see memberships_fn, plus n_<name>). RULES are
+# what gets run: each costs one connected-components run on the giant. Here one run with every condition applied
+# together.
 CONDITIONS = {
     "any type < 4 per key": F.col("max_same_type") < 4,
     "HEM < 4 per key": F.col("n_hem") < 4,
-    "key size: tapad < 8, liid < 10, id5 < 12": (
+    # liid uncapped beyond MAX_FANOUT: liid keys of every size are equally often in the giant.
+    "key size: tapad < 8, id5 < 12": (
         ((F.col("source") == "tapad") & (F.col("n_distinct") < 8))
-        | ((F.col("source") == "liid") & (F.col("n_distinct") < 10))
         | ((F.col("source") == "id5") & (F.col("n_distinct") < 12))
+        | (F.col("source") == "liid")
     ),
-    "node keeps its smallest key per source": F.col("key_rank") == 1,
+    # id5 and tapad nodes are always in 1 key, so this only bites liid: a node in 2+ liid keys loses all of them.
+    "liid node in < 2 keys": (F.col("source") != "liid") | (F.col("node_keys") < 2),
+    "IDFA < 2 per key": F.col("n_IDFA") < 2,
+    "AAID < 2 per key": F.col("n_AAID") < 2,
     "TTD < 4 per key": F.col("n_TTD") < 4,
-    "ST < 4 per key": F.col("n_ST") < 4,
+    "ST < 3 per key": F.col("n_ST") < 3,
+    "id5 key: TTD < 2": (F.col("source") != "id5") | (F.col("n_TTD") < 2),
 }
 RULES = {"all rules": functools.reduce(lambda a, b: a & b, CONDITIONS.values())}
 
@@ -238,6 +242,16 @@ def _per_source(nodes_df, flag):
 keys = keys_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/keys").withColumn("giant", F.col("giant").cast("boolean"))
 nodes = nodes_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/nodes").withColumn("giant", F.col("giant").cast("boolean"))
 
+
+@stage_dataframe(write_format="parquet")
+def type_counts_fn(memb_df, spark=None, write_path=None):
+    # Per key: nodes of each COUNT_TYPES group.
+    return memb_df.groupBy("source", "key").agg(
+        *[F.sum(F.col("type").isin(ts).cast("int")).alias(f"n_{n}") for n, ts in COUNT_TYPES.items()])
+
+
+type_counts = type_counts_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/type_counts_" + "_".join(COUNT_TYPES))
+
 # COMMAND ----------
 
 # MAGIC %md ## 2. The giant: components, nodes, type mix
@@ -264,8 +278,8 @@ _show(_types.sort_values("giant_pct", ascending=False).round(1), "node type mix:
 
 # COMMAND ----------
 
-def _key_table(col, edges):
-    pdf = keys.groupBy("source", _bucket(col, edges).alias(col), "giant").count().toPandas()
+def _key_table(col, edges, df=None):
+    pdf = (keys if df is None else df).groupBy("source", _bucket(col, edges).alias(col), "giant").count().toPandas()
     pdf = pdf.pivot_table(index=["source", col], columns="giant", values="count", fill_value=0).reset_index()
     tot = pdf.groupby("source")[[True, False]].transform("sum")
     return pd.DataFrame({
@@ -280,6 +294,11 @@ _show(_key_table("n_distinct", [2, 3, 4, 5, 7, 9, 13]).round(1), "keys by group 
 _show(_key_table("max_same_type", [1, 2, 3, 4, 5, 9]).round(1), "keys by most nodes of one type in the key")
 _show(_key_table("n_hem", [0, 1, 2, 3, 4, 9]).round(1), "keys by HEMs in the key")
 _show(_key_table("n_types", [1, 2, 3, 4]).round(1), "keys by distinct node types in the key")
+
+# Per-type counts behind the TTD / ST / IDFA / AAID conditions.
+_keys_tc = keys.join(type_counts, on=["source", "key"])
+for _n in COUNT_TYPES:
+    _show(_key_table(f"n_{_n}", [0, 1, 2, 3, 4], _keys_tc).round(1), f"keys by {_n} nodes in the key")
 
 # COMMAND ----------
 
@@ -333,27 +352,17 @@ def rest_hits_fn(memb_df, spark=None, write_path=None):
         *[F.max((~c).cast("int")).alias(f"hit_{_slug(n)}") for n, c in RULES.items()])
 
 
-@stage_dataframe(write_format="parquet")
-def type_counts_fn(memb_df, spark=None, write_path=None):
-    # Per key: nodes of each COUNT_TYPES type.
-    return memb_df.groupBy("source", "key").agg(
-        *[F.sum((F.col("type") == t).cast("int")).alias(f"n_{t}") for t in COUNT_TYPES])
+@stage_dataframe(write_format="parquet", partitionby=["giant"])
+def rule_inputs_fn(memb_df, type_counts, spark=None, write_path=None):
+    # Memberships plus every column the conditions read: n_<name> per key.
+    return memb_df.join(type_counts, on=["source", "key"])
 
 
-@stage_dataframe(write_format="parquet")
-def key_rank_fn(memb_df, spark=None, write_path=None):
-    # Nodes in 2+ keys of a source: rank their keys smallest first (ties by key). Everyone else is rank 1.
-    w = Window.partitionBy("source", "node_id").orderBy("n_distinct", "key")
-    return memb_df.filter(F.col("node_keys") >= 2).select("source", "node_id", "key", F.row_number().over(w).alias("key_rank"))
-
-
-_memb_rules = memberships
 if RULES:
-    if COUNT_TYPES:
-        _tc = type_counts_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/type_counts_" + "_".join(COUNT_TYPES))
-        _memb_rules = _memb_rules.join(_tc, on=["source", "key"])
-    _kr = key_rank_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/key_rank")
-    _memb_rules = _memb_rules.join(_kr, on=["source", "node_id", "key"], how="left").fillna(1, subset=["key_rank"])
+    # Staged once: the rest-of-graph pass and the connected-components run both read it.
+    _memb_rules = rule_inputs_fn(memberships, type_counts, spark=spark,
+                                 write_path=f"{OUT_PATH}/rule_inputs_" + "_".join(COUNT_TYPES)
+                                 ).withColumn("giant", F.col("giant").cast("boolean"))
 
 if RULES:
     _hits = rest_hits_fn(_memb_rules, spark=spark, write_path=f"{OUT_PATH}/rules/rest_hits_" + "_".join(map(_slug, RULES)))

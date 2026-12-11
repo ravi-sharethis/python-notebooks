@@ -1139,3 +1139,60 @@ Summing P is fair at 2 labelled nodes. At 3+ it runs about 0.07 high, so expecte
 | V5 | 23.26 | 12.32 | 10.94 | 0.530 | 1.37 |
 
 c = how many homogeneous components one mixed component wipes out. A component is worth keeping only if P > c/(1+c).
+
+## 18. What the IDGraph5 giant is made of (giant diagnostic, no rules, 2026-12-11)
+
+Notebook: `python-databricks/IDGraph/IDGraph_Giant_Diagnostic_Databricks.py` (sections 2-4, `RULES = {}`).
+Key = a source's person ID (id5 `individual_id5`, tapad `individual_id_tapad`, liid `liid`); nodes sharing one are linked. Key size = nodes in that key (capped at 16 in IDGraph5).
+
+**The giant.** One component of 697.2M nodes = 14.2% of the graph's 4,914M nodes.
+
+**Node types: giant vs the rest of the linked graph.**
+
+| type | giant % | rest % |
+|---|---|---|
+| TTD | 35.9 | 16.4 |
+| ID5_UID | 30.1 | 53.6 |
+| HEM_MD5 | 11.1 | 9.1 |
+| HARDWARE_ANDROID_AD_ID | 10.5 | 11.5 |
+| HARDWARE_IDFA | 8.3 | 8.1 |
+| ST | 4.1 | 1.3 |
+
+- TTD is 2.2x its share elsewhere, ST 3x; ID5_UID is under-represented.
+
+**No hubs within id5 or tapad.** Every id5 node and every tapad node is in exactly one key of that source. So the giant forms by chaining across sources: a node in an id5 key and a tapad key joins those two groups, another node joins that tapad key to a liid key, and so on.
+
+**liid is the main glue.**
+- 27% of the giant's liid nodes are in 2+ liid keys (rest: 15%). 2 keys: 62.7M, 3 keys: 12.1M.
+- The top 20 hubs are all MAIDs (IDFA / Android ad ID) in 7-9 liid keys each.
+- 57-70% of liid keys of every size are in the giant (id5 7-31%, tapad 8-38%). Even 2-node liid keys: 45.5%.
+- liid keys with 9+ nodes of one type: 74% in the giant.
+
+**Key size matters for id5 and tapad.** Share of keys in the giant rises with size: id5 7.1% (2 nodes) to 30.7% (13+); tapad 8.3% to 37.7%.
+
+**HEMs matter little.** id5 keys have no HEMs; liid keys at most 1. Only tapad varies: 18.5% of 0-HEM keys are in the giant vs 32.3% of 4-8-HEM keys.
+
+**Mixed-type id5 keys.** id5 keys with 2 node types: 37.6% in the giant; with 1 type: 4.7%. In the giant, 75.5% of id5 keys have 2 types (rest: 20.1%).
+
+**Most nodes of one type per key.** Keys in the giant skew to more same-type nodes: tapad 5-8 of one type = 38.3% of giant keys vs 28.1% of the rest; liid 32.4% vs 22.3%.
+
+### Rules for the combined run (agreed 2026-12-11)
+
+Each rule drops links: a dropped key no longer joins its nodes. A node becomes a singleton only if all its links are dropped. All rules are applied together in **one** connected-components run on the giant (`RULES = {"all rules": ...}`, conditions in `CONDITIONS`).
+
+| # | rule | what it drops | why (from the findings above) |
+|---|---|---|---|
+| 1 | any type < 4 per key | keys with 4+ nodes of one type | one person rarely has 4+ devices or IDs of one type; giant keys skew to more same-type nodes (tapad 5-8 of one type: 38% of giant keys vs 28% of the rest) |
+| 2 | HEM < 4 per key | keys with 4+ hashed emails | one person with 4+ emails is suspect; tapad keys with 4-8 HEMs are 32% in the giant vs 19% with none. Only affects tapad (id5 has no HEMs, liid at most 1) |
+| 3 | key size: tapad < 8, id5 < 12 | tapad keys of 8+ nodes, id5 keys of 12+ | bigger keys are more often in the giant (id5 7% -> 31%, tapad 8% -> 38%). liid left at the build cap of 16: its keys are 57-70% in the giant at every size, so size is not what drives liid |
+| 4 | liid node in < 2 keys | all liid links of a node in 2+ liid keys | id5 and tapad nodes are always in 1 key; liid is the exception (27% of the giant's liid nodes in 2+ keys) and every top-20 hub is a MAID in 7-9 liid keys. Strict on purpose: no partial keep |
+| 5 | IDFA < 2 per key, AAID < 2 per key | keys with 2+ IDFAs, or 2+ Android ad IDs (AAID) | the top hubs are all MAIDs; one person rarely has two iPhones or two Androids. Counted separately so one iPhone + one Android stays allowed |
+| 6 | TTD < 4 per key | keys with 4+ TTD nodes | TTD is 35.9% of the giant vs 16.4% of the rest (2.2x) |
+| 7 | ST < 3 per key | keys with 3+ ST nodes | ST is 4.1% of the giant vs 1.3% of the rest (3x) |
+| 8 | id5 key: TTD < 2 | id5 keys with 2+ TTD nodes | id5 keys with 2 node types are 37.6% in the giant vs 4.7% for 1 type; the second type is likely TTD (not yet checked) |
+
+**Dropped: "node in all 3 sources drops liid".** Proposed from reasoning only (a node in all three sources joins three groups). Not backed by data: the diagnostic never compared giant vs rest by sources per node, and a node confirmed by three sources is arguably better validated, not worse.
+
+**What to watch in the result.** `largest_M` / `n_giants` (is the giant gone), `ordinary_comps_M` (it should break into normal components) and `left_alone_pct` (singletons; rule 4 can strand nodes with no id5 or tapad link: about 75M giant nodes are in 2+ liid keys). `rest_keys_hit_pct` = keys outside the giant the rules would also cut.
+
+**Next.** Run the combined rule; if it kills the giant without many singletons, test which rules can be dropped.
