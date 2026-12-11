@@ -1176,6 +1176,21 @@ Key = a source's person ID (id5 `individual_id5`, tapad `individual_id_tapad`, l
 
 **Most nodes of one type per key.** Keys in the giant skew to more same-type nodes: tapad 5-8 of one type = 38.3% of giant keys vs 28.1% of the rest; liid 32.4% vs 22.3%.
 
+### The 32/10 giant vs the 16/6 giant (section 6, 2026-12-11)
+
+The 32/10 (IDGraph4) giant had 2,326.6M linked nodes. 697M of them are still in the 16/6 giant ("core", 30%); 1,629M fell off when the cap went from 32 to 16 (70%). Memberships counted at the 32 cap.
+
+**Who fell off, by type:** IDFA 82%, Android ad ID 78%, HEM 71%, ID5_UID 68%, ST 63%, TTD 63%. The tighter cap shed MAIDs most; TTD and ST stuck to the giant.
+
+**The keys that bridged core and fell-off ("spans both").** All have 17+ nodes, i.e. exactly the keys the 16 cap removed. Compared with keys wholly in the core:
+- Many nodes of one type: 9+ of one type in 100% of id5 bridges, 87% of liid, 60% of tapad (core-only keys: 7%, 16%, 4%).
+- liid bridges: 88% hold 1 HEM (core-only: 33%).
+- tapad bridges: 42% hold 4-8 HEMs (core-only: 16%).
+
+**liid nodes in 2+ liid keys:** 43% of core liid nodes vs 20% of fell-off ones. Multi-key liid nodes sit in the part of the giant that survived the tighter cap.
+
+**Reading.** The keys that held the bigger giant together were large keys with many nodes of one type, and for tapad many HEMs. That supports the same-type and HEM rules below. The liid multi-key nodes are concentrated in what is left, which supports the liid node rule.
+
 ### Rules for the combined run (agreed 2026-12-11)
 
 Each rule drops links: a dropped key no longer joins its nodes. A node becomes a singleton only if all its links are dropped. All rules are applied together in **one** connected-components run on the giant (`RULES = {"all rules": ...}`, conditions in `CONDITIONS`).

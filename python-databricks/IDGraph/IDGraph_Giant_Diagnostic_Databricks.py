@@ -408,15 +408,24 @@ def old_giant_parts_fn(parts, old_giant_df, giant_df, spark=None, write_path=Non
     )
 
 
+# Per-key part and per-key type stats staged separately, then joined: one combined job kept failing on retries.
 @stage_dataframe(write_format="parquet")
-def old_key_stats_fn(m, spark=None, write_path=None):
-    per_key = m.groupBy("source", "key").agg(
+def old_key_part_fn(m, spark=None, write_path=None):
+    return m.groupBy("source", "key").agg(
         F.max("n_distinct").alias("n_distinct"),
         F.when(F.min(F.col("core").cast("int")) == 1, "core only")
         .when(F.max(F.col("core").cast("int")) == 0, "fell off only").otherwise("spans both").alias("key_part"))
-    per_type = m.groupBy("source", "key", "type").agg(F.count("*").alias("n")).groupBy("source", "key").agg(
+
+
+@stage_dataframe(write_format="parquet")
+def old_key_types_fn(m, spark=None, write_path=None):
+    return m.groupBy("source", "key", "type").agg(F.count("*").alias("n")).groupBy("source", "key").agg(
         F.max("n").alias("max_same_type"),
         F.sum(F.when(F.col("type").startswith("HEM_"), F.col("n")).otherwise(0)).alias("n_hem"))
+
+
+@stage_dataframe(write_format="parquet")
+def old_key_stats_fn(per_key, per_type, spark=None, write_path=None):
     return per_key.join(per_type, on=["source", "key"])
 
 
@@ -431,7 +440,9 @@ if OLD_RESULT_PATH:
     _old_giant = giant_nodes_fn(spark.read.format("delta").load(OLD_RESULT_PATH), spark=spark,
                                 write_path=f"{OUT_PATH}/old_giant_nodes")
     _om = old_giant_parts_fn(_old_parts, _old_giant, giant_nodes, spark=spark, write_path=f"{OUT_PATH}/old_giant_parts")
-    _oks = old_key_stats_fn(_om, spark=spark, write_path=f"{OUT_PATH}/old_key_stats")
+    _okp = old_key_part_fn(_om, spark=spark, write_path=f"{OUT_PATH}/old_key_part")
+    _okt = old_key_types_fn(_om, spark=spark, write_path=f"{OUT_PATH}/old_key_types")
+    _oks = old_key_stats_fn(_okp, _okt, spark=spark, write_path=f"{OUT_PATH}/old_key_stats_v2")
     # Keys per node at the 32 cap, for these nodes only.
     _onodes = old_nodes_fn(_om, spark=spark, write_path=f"{OUT_PATH}/old_nodes")
     _part = F.when(F.col("core"), "core").otherwise("fell off")
