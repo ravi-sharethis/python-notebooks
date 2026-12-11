@@ -21,7 +21,7 @@
 # MAGIC
 # MAGIC Rule "as built" must give back the giant exactly (check). Affinity is not used here.
 # MAGIC
-# MAGIC **Setup**: `%pip install --force-reinstall graphframes-py==0.12.1` (as in `IDGraph_CC_Databricks.py`).
+# MAGIC **Setup**: `%pip install --force-reinstall graphframes-py==0.12.2` (as in `IDGraph_CC_Databricks.py`).
 
 # COMMAND ----------
 
@@ -331,7 +331,9 @@ def rule_cc_fn(memb_df, giant_df, cond, spark=None, write_path=None):
     nodes = giant_df.select(F.col("node_id").alias("id"))
     verts = nodes.unionByName(kept.select(F.col("key_v").alias("id")).distinct())
     g = GraphFrame(verts, kept.select(F.col("node_id").alias("src"), F.col("key_v").alias("dst")))
-    cc = g.connectedComponents(algorithm="graphframes", checkpointInterval=2, broadcastThreshold=-1)
+    # As in IDGraph_CC_Databricks.py: graphframes-py 0.12.2 rejects broadcastThreshold=-1; a threshold no vertex
+    # degree reaches disables broadcasting the same way.
+    cc = g.connectedComponents(algorithm="graphframes", checkpointInterval=2, broadcastThreshold=2**31 - 1)
     # Node vertices only; a node with no kept membership is its own component.
     return cc.join(nodes, on="id").select(F.col("id").alias("node_id"), "component")
 

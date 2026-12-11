@@ -264,7 +264,10 @@ in `python-databricks/`. TTD pricing work in `TTD/`, other notebooks in
   config back to 32/10 (6.65B edges, down from 64/20's 16.95B), the rerun
   completed. **Not yet disambiguated** whether `broadcastThreshold` or the
   smaller edge count is what actually fixed it — worth testing `broadcastThreshold=-1`
-  against the original 64/20 config if that config is ever revisited. A
+  against the original 64/20 config if that config is ever revisited.
+  (2026-12-11: cluster now on graphframes-py 0.12.2, which rejects -1; both CC
+  notebooks pass `broadcastThreshold=2**31 - 1` instead -- no vertex reaches
+  it, so broadcasting stays off.) A
   `spark.catalog.clearCache()`/`spark.conf.set(io.cache.enabled, false)`
   attempt was also tried and found unnecessary — left commented in the
   script as a tried-and-rejected marker.

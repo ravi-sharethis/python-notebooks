@@ -22,7 +22,7 @@
 # MAGIC completed stages instead of recomputing them -- the same problem that made the
 # MAGIC build-phase self-joins so painful to re-run after every restart.
 # MAGIC
-# MAGIC **Setup**: `%pip install --force-reinstall graphframes-py==0.12.1` --
+# MAGIC **Setup**: `%pip install --force-reinstall graphframes-py==0.12.2` --
 # MAGIC confirmed working on Databricks Runtime 17.3 LTS (Spark 4.0.0 / Scala 2.13).
 # MAGIC This resolves the GraphFrames/Spark-4.0/Scala-2.13 compatibility that was
 # MAGIC an open, unverified risk earlier in the project -- the pip-installable
@@ -89,7 +89,9 @@ print(f"{vertices.count():,} vertices, {edges_gf.count():,} edges")
 # MAGIC executor becoming completely unreachable mid-shuffle -- almost certainly an
 # MAGIC OOM kill, likely from GraphFrames' default `broadcastThreshold=1000000`
 # MAGIC attempting a broadcast join that blew up under skew. `broadcastThreshold=-1`
-# MAGIC disables broadcasting entirely, forcing plain shuffle joins throughout.
+# MAGIC disabled broadcasting entirely, forcing plain shuffle joins throughout.
+# MAGIC graphframes-py 0.12.2 rejects -1, so the threshold is now the largest int:
+# MAGIC no vertex reaches it, which has the same effect.
 # MAGIC Combined with the config being dialed back to MAX_FANOUT=32/STAR_THRESHOLD=10
 # MAGIC (6.65B edges), the rerun succeeded -- exactly which of the two fixed it
 # MAGIC (broadcastThreshold, or just less data) isn't disambiguated yet.
@@ -105,10 +107,14 @@ print(f"{vertices.count():,} vertices, {edges_gf.count():,} edges")
 # spark.conf.set("spark.databricks.io.cache.enabled", "false")
 
 
+# graphframes-py 0.12.2 rejects -1; a threshold no vertex degree reaches disables broadcasting the same way.
+NO_BROADCAST = 2**31 - 1
+
+
 @stage_dataframe(write_format="parquet")
 def connected_components_fn(graph, spark=None, write_path=None):
     return graph.connectedComponents(
-        algorithm="graphframes", checkpointInterval=2, broadcastThreshold=-1
+        algorithm="graphframes", checkpointInterval=2, broadcastThreshold=NO_BROADCAST
     )
 
 
