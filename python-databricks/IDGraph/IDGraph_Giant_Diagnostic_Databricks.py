@@ -150,29 +150,84 @@ def memberships_one_fn(via_label, key_col, max_fanout, spark=None, write_path=No
                                             "type", "n_distinct")
 
 
-@stage_dataframe(write_format="parquet")
-def memberships_fn(parts, result_df, spark=None, write_path=None):
-    # Per key: most nodes of one type, HEMs. Per node and source: linking keys (node_keys). Giant flag from result.
+def _union(parts):
     m = parts[0]
     for p in parts[1:]:
         m = m.unionByName(p)
-    per_type = m.groupBy("source", "key", "type").agg(F.count("*").alias("n"))
-    per_key = per_type.groupBy("source", "key").agg(
+    return m
+
+
+# Each group-by and join is staged on its own: a restart resumes from the last finished step, and every shuffle
+# reads materialized input (one combined plan here stalled).
+@stage_dataframe(write_format="parquet")
+def giant_nodes_fn(result_df, spark=None, write_path=None):
+    # Only the giant's nodes (~700M) -- the full result (4.9B) never enters a join.
+    return result_df.filter(F.col("component_size") >= GIANT_MIN_SIZE).select(F.col("id").alias("node_id"))
+
+
+@stage_dataframe(write_format="parquet")
+def key_stats_fn(parts, spark=None, write_path=None):
+    # Per key: most nodes of one type, HEMs, distinct types.
+    per_type = _union(parts).groupBy("source", "key", "type").agg(F.count("*").alias("n"))
+    return per_type.groupBy("source", "key").agg(
         F.max("n").alias("max_same_type"),
         F.sum(F.when(F.col("type").startswith("HEM_"), F.col("n")).otherwise(0)).alias("n_hem"),
         F.count("*").alias("n_types"),
     )
-    per_node = m.groupBy("source", "node_id").agg(F.count("*").alias("node_keys"))
-    comp = result_df.select(F.col("id").alias("node_id"), "component", "component_size")
+
+
+@stage_dataframe(write_format="parquet")
+def node_stats_fn(parts, spark=None, write_path=None):
+    # Per node and source: linking keys.
+    return _union(parts).groupBy("source", "node_id").agg(F.count("*").alias("node_keys"))
+
+
+@stage_dataframe(write_format="parquet", partitionby=["giant"])
+def memberships_fn(parts, key_stats, node_stats, giant_df, spark=None, write_path=None):
     return (
-        m.join(per_key, on=["source", "key"]).join(per_node, on=["source", "node_id"]).join(comp, on="node_id")
-        .withColumn("giant", F.col("component_size") >= GIANT_MIN_SIZE)
+        _union(parts).join(key_stats, on=["source", "key"]).join(node_stats, on=["source", "node_id"])
+        .join(giant_df.withColumn("giant", F.lit(True)), on="node_id", how="left")
+        .fillna(False, subset=["giant"])
     )
 
 
 result = spark.read.format("delta").load(RESULT_PATH)
+giant_nodes = giant_nodes_fn(result, spark=spark, write_path=f"{OUT_PATH}/giant_nodes")
 _parts = [memberships_one_fn(v, k, MAX_FANOUT, spark=spark, write_path=f"{OUT_PATH}/memberships_{v}") for v, k in VIA_KEY_COLS]
-memberships = memberships_fn(_parts, result, spark=spark, write_path=f"{OUT_PATH}/memberships")
+key_stats = key_stats_fn(_parts, spark=spark, write_path=f"{OUT_PATH}/key_stats")
+node_stats = node_stats_fn(_parts, spark=spark, write_path=f"{OUT_PATH}/node_stats")
+memberships = memberships_fn(_parts, key_stats, node_stats, giant_nodes, spark=spark, write_path=f"{OUT_PATH}/memberships")
+
+
+# One row per key and one per node, staged once: every table below reads these instead of re-scanning memberships.
+@stage_dataframe(write_format="parquet")
+def keys_fn(memb_df, spark=None, write_path=None):
+    return memb_df.groupBy("source", "key", "giant").agg(
+        F.first("n_distinct").alias("n_distinct"), F.first("max_same_type").alias("max_same_type"),
+        F.first("n_hem").alias("n_hem"), F.first("n_types").alias("n_types"))
+
+
+def _node_table(memb_df, flag):
+    # Per node: linking keys per source, all keys, and the sum of their sizes (upper bound on neighbours).
+    return memb_df.groupBy("node_id", "type", flag).agg(
+        F.count("*").alias("keys"), F.sum("n_distinct").alias("neighbours_upper"),
+        *[F.sum((F.col("source") == v).cast("int")).alias(f"keys_{v}") for v, _ in VIA_KEY_COLS])
+
+
+@stage_dataframe(write_format="parquet")
+def nodes_fn(memb_df, spark=None, write_path=None):
+    return _node_table(memb_df, "giant")
+
+
+def _per_source(nodes_df, flag):
+    # Long format: one row per (node, source it links in) with that source's key count.
+    parts = [nodes_df.filter(F.col(f"keys_{v}") > 0).select(F.lit(v).alias("source"), F.col(f"keys_{v}").alias("node_keys"), flag)
+             for v, _ in VIA_KEY_COLS]
+    return _union(parts)
+
+
+keys = keys_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/keys")
+nodes = nodes_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/nodes")
 
 # COMMAND ----------
 
@@ -188,7 +243,7 @@ _show(_gc.assign(nodes_M=_gc["nodes"] / 1e6, pct_of_graph=100 * _gc["nodes"] / _
 GIANT_NODES = int(_gc["nodes"].sum())
 
 # Node types come from the memberships (every giant node has one), the rest of the graph for comparison.
-_types = memberships.select("node_id", "type", "giant").distinct().groupBy("giant", "type").count().toPandas()
+_types = nodes.groupBy("giant", "type").count().toPandas()
 _types = _types.pivot(index="type", columns="giant", values="count").fillna(0)
 _types = pd.DataFrame({"giant_pct": 100 * _types[True] / _types[True].sum(),
                        "rest_linked_pct": 100 * _types[False] / _types[False].sum()}).reset_index()
@@ -199,11 +254,6 @@ _show(_types.sort_values("giant_pct", ascending=False).round(1), "node type mix:
 # MAGIC %md ## 3. The giant's keys vs the rest
 
 # COMMAND ----------
-
-keys = memberships.groupBy("source", "key", "giant").agg(
-    F.first("n_distinct").alias("n_distinct"), F.first("max_same_type").alias("max_same_type"),
-    F.first("n_hem").alias("n_hem"), F.first("n_types").alias("n_types"))
-
 
 def _key_table(col, edges):
     pdf = keys.groupBy("source", _bucket(col, edges).alias(col), "giant").count().toPandas()
@@ -228,8 +278,7 @@ _show(_key_table("n_types", [1, 2, 3, 4]).round(1), "keys by distinct node types
 
 # COMMAND ----------
 
-_deg = memberships.select("source", "node_id", "node_keys", "giant").distinct()
-_dt = _deg.groupBy("source", _bucket("node_keys", [1, 2, 3, 4, 8, 16, 64]).alias("node_keys"), "giant").count().toPandas()
+_dt = _per_source(nodes, "giant").groupBy("source", _bucket("node_keys", [1, 2, 3, 4, 8, 16, 64]).alias("node_keys"), "giant").count().toPandas()
 _dt = _dt.pivot_table(index=["source", "node_keys"], columns="giant", values="count", fill_value=0).reset_index()
 _tot = _dt.groupby("source")[[True, False]].transform("sum")
 _dt = pd.DataFrame({"source": _dt["source"], "node_keys": _dt["node_keys"],
@@ -237,10 +286,7 @@ _dt = pd.DataFrame({"source": _dt["source"], "node_keys": _dt["node_keys"],
                     "rest_nodes_M": _dt[False] / 1e6, "rest_pct": 100 * _dt[False] / _tot[False]})
 _show(_dt.pipe(_by_bucket, ["source", "node_keys"]).round(2), "nodes by linking keys per source: giant vs rest")
 
-_hubs = (memberships.filter(F.col("giant")).groupBy("node_id", "type")
-         .agg(F.sum("n_distinct").alias("neighbours_upper"), F.countDistinct("source", "key").alias("keys"),
-              *[F.sum((F.col("source") == v).cast("int")).alias(f"keys_{v}") for v, _ in VIA_KEY_COLS])
-         .orderBy(F.desc("keys")).limit(TOP_HUBS).toPandas())
+_hubs = nodes.filter(F.col("giant")).drop("giant").orderBy(F.desc("keys")).limit(TOP_HUBS).toPandas()
 _show(_hubs, f"top {TOP_HUBS} giant nodes by linking keys (neighbours_upper = sum of their keys' sizes)")
 
 # COMMAND ----------
@@ -251,10 +297,10 @@ _show(_hubs, f"top {TOP_HUBS} giant nodes by linking keys (neighbours_upper = su
 
 
 @stage_dataframe(write_format="parquet")
-def rule_cc_fn(memb_df, cond, spark=None, write_path=None):
+def rule_cc_fn(memb_df, giant_df, cond, spark=None, write_path=None):
     kept = memb_df.filter(F.col("giant") & cond).select(
         "node_id", F.concat(F.lit("key:"), F.col("source"), F.lit(":"), F.col("key")).alias("key_v"))
-    nodes = memb_df.filter(F.col("giant")).select(F.col("node_id").alias("id")).distinct()
+    nodes = giant_df.select(F.col("node_id").alias("id"))
     verts = nodes.unionByName(kept.select(F.col("key_v").alias("id")).distinct())
     g = GraphFrame(verts, kept.select(F.col("node_id").alias("src"), F.col("key_v").alias("dst")))
     cc = g.connectedComponents(algorithm="graphframes", checkpointInterval=2, broadcastThreshold=-1)
@@ -267,12 +313,24 @@ def rule_sizes_fn(cc_df, spark=None, write_path=None):
     return cc_df.groupBy("component").agg(F.count("*").alias("size"))
 
 
-_rest_keys = memberships.filter(~F.col("giant")).select("source", "key").distinct().count()
+def _slug(name):
+    return "".join(c if c.isalnum() else "_" for c in name).strip("_")
+
+
+@stage_dataframe(write_format="parquet")
+def rest_hits_fn(memb_df, spark=None, write_path=None):
+    # Per key outside the giant: 1 if the rule drops any of its memberships -- every rule in one pass.
+    return memb_df.filter(~F.col("giant")).groupBy("source", "key").agg(
+        *[F.max((~c).cast("int")).alias(f"hit_{_slug(n)}") for n, c in RULES.items()])
+
+
+if RULES:
+    _hits = rest_hits_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/rules/rest_hits_" + "_".join(map(_slug, RULES)))
+    _hit_counts = _hits.agg(F.count("*").alias("n"), *[F.sum(f"hit_{_slug(n)}").alias(n) for n in RULES]).toPandas().iloc[0]
 _rows = []
 for _name, _cond in RULES.items():
-    _slug = "".join(c if c.isalnum() else "_" for c in _name).strip("_")
-    _cc = rule_cc_fn(memberships, _cond, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug}/cc")
-    _sz = rule_sizes_fn(_cc, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug}/sizes")
+    _cc = rule_cc_fn(memberships, giant_nodes, _cond, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/cc")
+    _sz = rule_sizes_fn(_cc, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/sizes")
     _s = _sz.agg(
         F.max("size").alias("largest"),
         F.sum(F.when(F.col("size") >= GIANT_MIN_SIZE, F.col("size")).otherwise(0)).alias("in_giants"),
@@ -280,11 +338,10 @@ for _name, _cond in RULES.items():
         F.sum(F.when(F.col("size") == 1, 1).otherwise(0)).alias("alone"),
         F.sum(((F.col("size") >= 2) & (F.col("size") < GIANT_MIN_SIZE)).cast("long")).alias("n_ordinary"),
     ).toPandas().iloc[0]
-    _rest = memberships.filter(~F.col("giant") & ~_cond).select("source", "key").distinct().count()
     _rows.append({"rule": _name, "largest_M": _s["largest"] / 1e6, "n_giants": int(_s["n_giants"]),
                   "in_giants_pct": 100 * _s["in_giants"] / GIANT_NODES,
                   "ordinary_comps_M": _s["n_ordinary"] / 1e6, "left_alone_pct": 100 * _s["alone"] / GIANT_NODES,
-                  "rest_keys_hit_pct": 100 * _rest / _rest_keys})
+                  "rest_keys_hit_pct": 100 * _hit_counts[_name] / _hit_counts["n"]})
     if _name == "as built":
         assert _s["in_giants"] == GIANT_NODES and _s["n_giants"] == len(_gc), (
             f"as built does not give back the giant: {_s.to_dict()} vs {GIANT_NODES:,} nodes in {len(_gc)}")
@@ -303,33 +360,43 @@ _show(rules_table.round(2), f"rules on the giant ({GIANT_NODES / 1e6:,.1f}M node
 
 
 @stage_dataframe(write_format="parquet")
-def old_memberships_fn(parts, old_result_df, result_df, spark=None, write_path=None):
-    m = parts[0]
-    for p in parts[1:]:
-        m = m.unionByName(p)
-    old = old_result_df.filter(F.col("component_size") >= GIANT_MIN_SIZE).select(F.col("id").alias("node_id"))
-    core = result_df.select(F.col("id").alias("node_id"), (F.col("component_size") >= GIANT_MIN_SIZE).alias("core"))
-    m = m.join(old, on="node_id").join(core, on="node_id")
+def old_giant_parts_fn(parts, old_giant_df, giant_df, spark=None, write_path=None):
+    # Memberships of the 32/10 giant's nodes only, core = also in the 16/6 giant.
+    return (
+        _union(parts).join(old_giant_df, on="node_id")
+        .join(giant_df.withColumn("core", F.lit(True)), on="node_id", how="left").fillna(False, subset=["core"])
+    )
+
+
+@stage_dataframe(write_format="parquet")
+def old_key_stats_fn(m, spark=None, write_path=None):
     per_key = m.groupBy("source", "key").agg(
+        F.first("n_distinct").alias("n_distinct"),
         F.when(F.min(F.col("core").cast("int")) == 1, "core only")
         .when(F.max(F.col("core").cast("int")) == 0, "fell off only").otherwise("spans both").alias("key_part"))
     per_type = m.groupBy("source", "key", "type").agg(F.count("*").alias("n")).groupBy("source", "key").agg(
         F.max("n").alias("max_same_type"),
         F.sum(F.when(F.col("type").startswith("HEM_"), F.col("n")).otherwise(0)).alias("n_hem"))
-    per_node = m.groupBy("source", "node_id").agg(F.count("*").alias("node_keys"))
-    return m.join(per_key, on=["source", "key"]).join(per_type, on=["source", "key"]).join(
-        per_node, on=["source", "node_id"])
+    return per_key.join(per_type, on=["source", "key"])
+
+
+@stage_dataframe(write_format="parquet")
+def old_nodes_fn(m, spark=None, write_path=None):
+    return _node_table(m, "core")
 
 
 if OLD_RESULT_PATH:
     _old_parts = [memberships_one_fn(v, k, OLD_MAX_FANOUT, spark=spark, write_path=f"{OUT_PATH}/memberships{OLD_MAX_FANOUT}_{v}")
                   for v, k in VIA_KEY_COLS]
-    old_memberships = old_memberships_fn(_old_parts, spark.read.format("delta").load(OLD_RESULT_PATH), result,
-                                         spark=spark, write_path=f"{OUT_PATH}/old_giant_memberships")
+    _old_giant = giant_nodes_fn(spark.read.format("delta").load(OLD_RESULT_PATH), spark=spark,
+                                write_path=f"{OUT_PATH}/old_giant_nodes")
+    _om = old_giant_parts_fn(_old_parts, _old_giant, giant_nodes, spark=spark, write_path=f"{OUT_PATH}/old_giant_parts")
+    _oks = old_key_stats_fn(_om, spark=spark, write_path=f"{OUT_PATH}/old_key_stats")
+    # Keys per node at the 32 cap, for these nodes only.
+    _onodes = old_nodes_fn(_om, spark=spark, write_path=f"{OUT_PATH}/old_nodes")
     _part = F.when(F.col("core"), "core").otherwise("fell off")
 
-    _on = old_memberships.select("node_id", "type", _part.alias("part")).distinct()
-    _ot = _on.groupBy("part", "type").count().toPandas().pivot(index="type", columns="part", values="count").fillna(0)
+    _ot = _onodes.groupBy(_part.alias("part"), "type").count().toPandas().pivot(index="type", columns="part", values="count").fillna(0)
     _old_total = _ot.values.sum()
     _ot_out = pd.DataFrame({"core_M": _ot["core"] / 1e6, "core_pct": 100 * _ot["core"] / _ot["core"].sum(),
                             "fell_off_M": _ot["fell off"] / 1e6,
@@ -338,9 +405,7 @@ if OLD_RESULT_PATH:
     _show(_ot_out.reset_index().sort_values("core_M", ascending=False).round(2),
           f"32/10 giant ({_old_total / 1e6:,.1f}M linked nodes): core still in the 16/6 giant vs fell off, by type")
 
-    _ok = old_memberships.groupBy("source", "key").agg(
-        F.first("key_part").alias("key_part"), F.first("n_distinct").alias("n_distinct"),
-        F.first("max_same_type").alias("max_same_type"), F.first("n_hem").alias("n_hem"))
+    _ok = _oks
 
     def _old_key_table(col, edges):
         pdf = _ok.groupBy("source", _bucket(col, edges).alias(col), "key_part").count().toPandas()
@@ -353,8 +418,7 @@ if OLD_RESULT_PATH:
     _show(_old_key_table("max_same_type", [1, 2, 3, 4, 5, 9]).round(1), "32/10 giant keys by most nodes of one type")
     _show(_old_key_table("n_hem", [0, 1, 2, 3, 4, 9]).round(1), "32/10 giant keys by HEMs in the key")
 
-    _od = old_memberships.select("source", "node_id", "node_keys", _part.alias("part")).distinct()
-    _od = _od.groupBy("source", _bucket("node_keys", [1, 2, 3, 4, 8, 16, 64]).alias("node_keys"), "part").count().toPandas()
+    _od = _per_source(_onodes.withColumn("part", _part), "part").groupBy("source", _bucket("node_keys", [1, 2, 3, 4, 8, 16, 64]).alias("node_keys"), "part").count().toPandas()
     _od = _od.pivot_table(index=["source", "node_keys"], columns="part", values="count", fill_value=0)
     _od = (100 * _od / _od.groupby("source").transform("sum")).add_suffix("_pct").reset_index()
     _show(_od.pipe(_by_bucket, ["source", "node_keys"]).round(2),
