@@ -11,7 +11,7 @@
 # MAGIC 3. **Its nodes vs the rest**: keys per node per source (high = a hub that can stitch many keys together),
 # MAGIC    and the top hubs.
 # MAGIC 4. **Rules**: each rule drops memberships, then connected components are re-run on the giant only
-# MAGIC    (node + key vertices). Per rule: largest component left, nodes still in giant-size components, nodes left
+# MAGIC    (on its keys, by min-label propagation, each round saved). Per rule: largest component left, nodes still in giant-size components, nodes left
 # MAGIC    alone, and the share of keys the rule would drop outside the giant (its cost on the rest of the graph,
 # MAGIC    to be judged later with `IDGraph_Graph_Eval_Databricks.py` on a rebuild).
 # MAGIC
@@ -21,7 +21,7 @@
 # MAGIC
 # MAGIC Rule "as built" must give back the giant exactly (check). Affinity is not used here.
 # MAGIC
-# MAGIC **Setup**: `%pip install --force-reinstall graphframes-py==0.12.2` (as in `IDGraph_CC_Databricks.py`).
+# MAGIC **Setup**: no GraphFrames needed (it killed the driver on the giant even run on keys only).
 
 # COMMAND ----------
 
@@ -46,7 +46,6 @@ import sys
 # staging_df.py lives one level up, in python-databricks/.
 sys.path.append(os.path.abspath(".."))
 
-from graphframes import GraphFrame
 from pyspark.sql import functions as F
 from staging_df import _path_exists, stage_dataframe
 
@@ -62,8 +61,6 @@ GRAPH_ROOT = "s3://data-science-research/ravi/IDGraph5"
 BUILD_OUTPUT_PATH = f"{GRAPH_ROOT}/build_output"
 RESULT_PATH = f"{GRAPH_ROOT}/cc_output/result"  # delta: id, component, component_size
 OUT_PATH = f"{GRAPH_ROOT}/giant_diagnostic"
-CHECKPOINT_PATH = f"{OUT_PATH}/gf_checkpoints"
-spark.sparkContext.setCheckpointDir(CHECKPOINT_PATH)
 
 # Must match the build of GRAPH_ROOT (IDGraph5 = 16/6).
 MAX_FANOUT = 16
@@ -74,6 +71,8 @@ DENYLIST = {
     },
 }
 GIANT_MIN_SIZE = 100_001
+# Connected components (section 5): stop after this many rounds if labels still change (then it raises).
+MAX_CC_ROUNDS = 60
 TOP_HUBS = 20
 # The looser build to compare with (IDGraph4 = 32/10); "" skips section 6.
 OLD_RESULT_PATH = "s3://data-science-research/ravi/IDGraph4/cc_output/result"
@@ -325,8 +324,8 @@ _show(_hubs, f"top {TOP_HUBS} giant nodes by linking keys (neighbours_upper = su
 
 
 # Connected components on the person IDs (keys), not the nodes: a node with one kept key can't join anything, so
-# only keys go into GraphFrames, linked through nodes in 2+ kept keys. Nodes get their key's component afterwards.
-# Same components as running on nodes + keys, with ~130M vertices instead of ~830M (the driver died on the latter).
+# only keys are labelled, linked through nodes in 2+ kept keys. Nodes get their key's component afterwards.
+# Same components as running on nodes + keys, with ~130M vertices instead of ~830M.
 @stage_dataframe(write_format="parquet")
 def kept_fn(memb_df, cond, spark=None, write_path=None):
     # The giant's memberships that pass the rule; key_v = one id per (source, key).
@@ -344,13 +343,44 @@ def key_links_fn(kept_df, spark=None, write_path=None):
 
 
 @stage_dataframe(write_format="parquet")
+def key_nbrs_fn(links_df, spark=None, write_path=None):
+    # Links in both directions: src's label flows to dst.
+    return links_df.unionByName(links_df.select(F.col("dst").alias("src"), F.col("src").alias("dst"))).distinct()
+
+
+@stage_dataframe(write_format="parquet")
+def cc_labels0_fn(kept_df, spark=None, write_path=None):
+    return kept_df.select(F.col("key_v").alias("id")).distinct().withColumn("label", F.col("id"))
+
+
+@stage_dataframe(write_format="parquet")
+def cc_round_fn(labels_df, nbrs_df, spark=None, write_path=None):
+    # Min-label propagation: take the smallest label among yourself and your neighbours, then your label's label
+    # (pointer jumping, so long chains collapse fast). Labels only fall and always name a key in the same
+    # component; at the fixed point every key holds its component's smallest key.
+    nmin = (nbrs_df.join(labels_df.select(F.col("id").alias("src"), F.col("label").alias("nl")), on="src")
+            .groupBy(F.col("dst").alias("id")).agg(F.min("nl").alias("nmin")))
+    step = labels_df.join(nmin, on="id", how="left").select(
+        "id", F.col("label").alias("old"), F.least("label", F.coalesce("nmin", "label")).alias("l1"))
+    jump = step.select(F.col("id").alias("l1"), F.col("l1").alias("l2"))
+    return step.join(jump, on="l1", how="left").select(
+        "id", F.least("l1", F.coalesce("l2", "l1")).alias("label"), "old").select(
+        "id", "label", (F.col("label") != F.col("old")).cast("int").alias("changed"))
+
+
+@stage_dataframe(write_format="parquet")
 def key_cc_fn(kept_df, links_df, spark=None, write_path=None):
-    verts = kept_df.select(F.col("key_v").alias("id")).distinct()
-    # As in IDGraph_CC_Databricks.py: graphframes-py 0.12.2 rejects broadcastThreshold=-1; a threshold no vertex
-    # degree reaches disables broadcasting the same way.
-    cc = GraphFrame(verts, links_df).connectedComponents(
-        algorithm="graphframes", checkpointInterval=2, broadcastThreshold=2**31 - 1)
-    return cc.select(F.col("id").alias("key_v"), F.col("component").cast("string").alias("component"))
+    # Each round is saved under <write_path>_rounds/NNN: a restart resumes from the last saved round, and the driver
+    # only ever plans one round (GraphFrames' own loop killed it).
+    nbrs = key_nbrs_fn(links_df, spark=spark, write_path=f"{write_path}_nbrs")
+    labels = cc_labels0_fn(kept_df, spark=spark, write_path=f"{write_path}_rounds/000")
+    for r in range(1, MAX_CC_ROUNDS + 1):
+        labels = cc_round_fn(labels.select("id", "label"), nbrs, spark=spark, write_path=f"{write_path}_rounds/{r:03d}")
+        changed = labels.agg(F.sum("changed")).first()[0] or 0
+        print(f"  connected components round {r}: {changed:,} keys changed label")
+        if changed == 0:
+            return labels.select(F.col("id").alias("key_v"), F.col("label").alias("component"))
+    raise RuntimeError(f"connected components did not converge in {MAX_CC_ROUNDS} rounds; raise MAX_CC_ROUNDS and rerun")
 
 
 @stage_dataframe(write_format="parquet")
