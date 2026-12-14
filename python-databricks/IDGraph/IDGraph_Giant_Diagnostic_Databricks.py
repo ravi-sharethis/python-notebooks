@@ -39,6 +39,7 @@ spark.conf.set("spark.databricks.delta.optimizeWrite.enabled", "true")
 # COMMAND ----------
 
 import functools
+import hashlib
 import os
 import sys
 
@@ -414,11 +415,46 @@ def rule_inputs_fn(memb_df, type_counts, spark=None, write_path=None):
     return memb_df.join(type_counts, on=["source", "key"])
 
 
-if RULES:
-    # Staged once: the rest-of-graph pass and the connected-components run both read it.
+if RULES or CONDITIONS:
+    # Staged once: the cost table, the rest-of-graph pass and the connected-components run all read it.
     _memb_rules = rule_inputs_fn(memberships, type_counts, spark=spark,
                                  write_path=f"{OUT_PATH}/rule_inputs_" + "_".join(COUNT_TYPES)
                                  ).withColumn("giant", F.col("giant").cast("boolean"))
+
+
+# What each condition costs on its own, without connected components: one pass per table, every condition at once.
+# "all conditions" = every condition together, for comparison with the connected-components run.
+_COST = {**CONDITIONS, "all conditions": functools.reduce(lambda a, b: a & b, CONDITIONS.values())} if CONDITIONS else {}
+_COST_TAG = hashlib.md5("|".join(_COST).encode()).hexdigest()[:8]
+
+
+@stage_dataframe(write_format="parquet")
+def cost_keys_fn(memb_df, spark=None, write_path=None):
+    # Per key: 1 if the condition drops any of its memberships.
+    return memb_df.groupBy("source", "key", "giant").agg(
+        *[F.max((~c).cast("int")).alias(f"hit_{_slug(n)}") for n, c in _COST.items()])
+
+
+@stage_dataframe(write_format="parquet")
+def cost_nodes_fn(memb_df, spark=None, write_path=None):
+    # Per giant node: 1 if the condition drops all of its memberships (it is then certainly left alone).
+    return memb_df.filter(F.col("giant")).groupBy("node_id").agg(
+        *[F.min((~c).cast("int")).alias(f"lost_{_slug(n)}") for n, c in _COST.items()])
+
+
+if _COST:
+    _ck = cost_keys_fn(_memb_rules, spark=spark, write_path=f"{OUT_PATH}/rules/cost_keys_{_COST_TAG}")
+    _cn = cost_nodes_fn(_memb_rules, spark=spark, write_path=f"{OUT_PATH}/rules/cost_nodes_{_COST_TAG}")
+    _kc = _ck.groupBy("giant").agg(F.count("*").alias("n"), *[F.sum(f"hit_{_slug(n)}").alias(n) for n in _COST]).toPandas().set_index("giant")
+    _nc = _cn.agg(*[F.sum(f"lost_{_slug(n)}").alias(n) for n in _COST]).toPandas().iloc[0]
+    rule_costs = pd.DataFrame([{
+        "condition": n,
+        "giant_keys_hit_pct": 100 * _kc.loc[True, n] / _kc.loc[True, "n"],
+        "giant_nodes_lose_all_pct": 100 * _nc[n] / GIANT_NODES,
+        "rest_keys_hit_pct": 100 * _kc.loc[False, n] / _kc.loc[False, "n"],
+    } for n in _COST])
+    _show(rule_costs.round(2), "each condition on its own (no connected components): keys hit = lose at least one "
+                               "membership; nodes lose all = certainly left alone (a floor on left_alone_pct)")
 
 if RULES:
     _hits = rest_hits_fn(_memb_rules, spark=spark, write_path=f"{OUT_PATH}/rules/rest_hits_" + "_".join(map(_slug, RULES)))
@@ -541,7 +577,7 @@ if OLD_RESULT_PATH:
 
 # COMMAND ----------
 
-_csv = ([("giant_types", _types)] + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
+_csv = ([("giant_types", _types)] + ([("rule_costs", rule_costs)] if _COST else []) + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
         + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)])
 if OLD_RESULT_PATH:
     _csv += [("old_giant_types", _ot_out.reset_index()), ("old_giant_node_keys", _od)]

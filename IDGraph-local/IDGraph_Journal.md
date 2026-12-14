@@ -1221,3 +1221,15 @@ Each rule drops links: a dropped key no longer joins its nodes. A node becomes a
 **What to watch in the result.** `largest_M` / `n_giants` (is the giant gone), `ordinary_comps_M` (it should break into normal components) and `left_alone_pct` (singletons; rule 4 can strand nodes with no id5 or tapad link: about 75M giant nodes are in 2+ liid keys). `rest_keys_hit_pct` = keys outside the giant the rules would also cut.
 
 **Next.** Run the combined rule; if it kills the giant without many singletons, test which rules can be dropped.
+
+### Result: all 7 rules together (2026-12-14)
+
+One connected-components run on the giant (697.2M nodes) with all 7 rules applied. Converged in 8 rounds.
+
+| largest component | components of 100K+ | ordinary components (2+ nodes) | giant nodes left alone | keys outside the giant hit |
+|---|---|---|---|---|
+| < 50K nodes | 0 | 31.8M (~117M nodes, ~3.7 each) | 83.2% (~580M) | 42.3% |
+
+**Reading.** The giant is gone, but the rules together are far too strict: most giant nodes lose every link and end up alone (fragmentation), and 42% of keys outside the giant would lose at least one membership. Likely drivers: "any type < 4" (drops ~61% of the giant's tapad keys, ~39% of its id5 keys) and "tapad < 8" (~55% of its tapad keys). Next: a per-condition cost table (each condition alone: keys hit, giant nodes losing all links, keys hit outside the giant), then loosen or drop the worst and rerun.
+
+**How connected components runs here.** GraphFrames killed the driver on the giant (even with a 96 GB driver, even on keys only). The notebook now runs its own: connected components on the kept keys only (nodes in 2+ kept keys link them), by min-label propagation with pointer jumping, each round saved to S3 so a restart resumes. Same components as the node + key graph (checked on toy data).
