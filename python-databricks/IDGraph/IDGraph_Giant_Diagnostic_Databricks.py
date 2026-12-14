@@ -460,6 +460,7 @@ if RULES:
     _hits = rest_hits_fn(_memb_rules, spark=spark, write_path=f"{OUT_PATH}/rules/rest_hits_" + "_".join(map(_slug, RULES)))
     _hit_counts = _hits.agg(F.count("*").alias("n"), *[F.sum(f"hit_{_slug(n)}").alias(n) for n in RULES]).toPandas().iloc[0]
 _rows = []
+_size_dists = {}
 for _name, _cond in RULES.items():
     _rp = f"{OUT_PATH}/rules/{_slug(_name)}"
     _kept = kept_fn(_memb_rules, _cond, spark=spark, write_path=f"{_rp}/kept")
@@ -474,7 +475,15 @@ for _name, _cond in RULES.items():
         F.sum(F.when(F.col("size") == 1, 1).otherwise(0)).alias("alone"),
         F.sum(((F.col("size") >= 2) & (F.col("size") < GIANT_MIN_SIZE)).cast("long")).alias("n_ordinary"),
     ).toPandas().iloc[0]
-    _rows.append({"rule": _name, "largest_M": _s["largest"] / 1e6, "n_giants": int(_s["n_giants"]),
+    # Size distribution of what the giant broke into, and the largest pieces.
+    _dist = _sz.groupBy(_bucket("size", [1, 2, 3, 4, 5, 10, 100, 1000, 10000]).alias("size")).agg(
+        F.count("*").alias("components"), F.sum("size").alias("nodes")).toPandas()
+    _dist = pd.DataFrame({"size": _dist["size"], "components_M": _dist["components"] / 1e6,
+                          "nodes_M": _dist["nodes"] / 1e6, "nodes_pct": 100 * _dist["nodes"] / GIANT_NODES})
+    _size_dists[_name] = _dist.pipe(_by_bucket, ["size"]).round(3)
+    _show(_size_dists[_name], f"{_name}: the giant's nodes by size of the component they end up in")
+    _show(_sz.orderBy(F.desc("size")).limit(10).toPandas(), f"{_name}: 10 largest components")
+    _rows.append({"rule": _name, "largest": int(_s["largest"]), "n_giants": int(_s["n_giants"]),
                   "in_giants_pct": 100 * _s["in_giants"] / GIANT_NODES,
                   "ordinary_comps_M": _s["n_ordinary"] / 1e6, "left_alone_pct": 100 * _s["alone"] / GIANT_NODES,
                   "rest_keys_hit_pct": 100 * _hit_counts[_name] / _hit_counts["n"]})
@@ -577,7 +586,8 @@ if OLD_RESULT_PATH:
 
 # COMMAND ----------
 
-_csv = ([("giant_types", _types)] + ([("rule_costs", rule_costs)] if _COST else []) + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
+_csv = ([("giant_types", _types)] + ([("rule_costs", rule_costs)] if _COST else [])
+        + [(f"sizes_{_slug(_n)}", _d) for _n, _d in _size_dists.items()] + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
         + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)])
 if OLD_RESULT_PATH:
     _csv += [("old_giant_types", _ot_out.reset_index()), ("old_giant_node_keys", _od)]
