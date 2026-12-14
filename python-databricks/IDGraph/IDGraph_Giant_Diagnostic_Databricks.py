@@ -324,18 +324,42 @@ _show(_hubs, f"top {TOP_HUBS} giant nodes by linking keys (neighbours_upper = su
 # COMMAND ----------
 
 
+# Connected components on the person IDs (keys), not the nodes: a node with one kept key can't join anything, so
+# only keys go into GraphFrames, linked through nodes in 2+ kept keys. Nodes get their key's component afterwards.
+# Same components as running on nodes + keys, with ~130M vertices instead of ~830M (the driver died on the latter).
 @stage_dataframe(write_format="parquet")
-def rule_cc_fn(memb_df, giant_df, cond, spark=None, write_path=None):
-    kept = memb_df.filter(F.col("giant") & cond).select(
+def kept_fn(memb_df, cond, spark=None, write_path=None):
+    # The giant's memberships that pass the rule; key_v = one id per (source, key).
+    return memb_df.filter(F.col("giant") & cond).select(
         "node_id", F.concat(F.lit("key:"), F.col("source"), F.lit(":"), F.col("key")).alias("key_v"))
-    nodes = giant_df.select(F.col("node_id").alias("id"))
-    verts = nodes.unionByName(kept.select(F.col("key_v").alias("id")).distinct())
-    g = GraphFrame(verts, kept.select(F.col("node_id").alias("src"), F.col("key_v").alias("dst")))
+
+
+@stage_dataframe(write_format="parquet")
+def key_links_fn(kept_df, spark=None, write_path=None):
+    # Each node in 2+ kept keys links them all to its smallest key (a star: same connectivity, fewest edges).
+    anchor = kept_df.groupBy("node_id").agg(F.min("key_v").alias("anchor"), F.count("*").alias("n_keys"))
+    return (kept_df.join(anchor.filter(F.col("n_keys") >= 2), on="node_id")
+            .filter(F.col("key_v") != F.col("anchor"))
+            .select(F.col("key_v").alias("src"), F.col("anchor").alias("dst")).distinct())
+
+
+@stage_dataframe(write_format="parquet")
+def key_cc_fn(kept_df, links_df, spark=None, write_path=None):
+    verts = kept_df.select(F.col("key_v").alias("id")).distinct()
     # As in IDGraph_CC_Databricks.py: graphframes-py 0.12.2 rejects broadcastThreshold=-1; a threshold no vertex
     # degree reaches disables broadcasting the same way.
-    cc = g.connectedComponents(algorithm="graphframes", checkpointInterval=2, broadcastThreshold=2**31 - 1)
-    # Node vertices only; a node with no kept membership is its own component.
-    return cc.join(nodes, on="id").select(F.col("id").alias("node_id"), "component")
+    cc = GraphFrame(verts, links_df).connectedComponents(
+        algorithm="graphframes", checkpointInterval=2, broadcastThreshold=2**31 - 1)
+    return cc.select(F.col("id").alias("key_v"), F.col("component").cast("string").alias("component"))
+
+
+@stage_dataframe(write_format="parquet")
+def rule_cc_fn(kept_df, key_cc_df, giant_df, spark=None, write_path=None):
+    # Every giant node: the component of its kept keys (all the same), or its own if it has none.
+    node_comp = kept_df.join(key_cc_df, on="key_v").groupBy("node_id").agg(F.min("component").alias("component"))
+    return (giant_df.select("node_id").join(node_comp, on="node_id", how="left")
+            .select("node_id", F.coalesce(F.concat(F.lit("k:"), F.col("component")),
+                                          F.concat(F.lit("n:"), F.col("node_id"))).alias("component")))
 
 
 @stage_dataframe(write_format="parquet")
@@ -371,7 +395,11 @@ if RULES:
     _hit_counts = _hits.agg(F.count("*").alias("n"), *[F.sum(f"hit_{_slug(n)}").alias(n) for n in RULES]).toPandas().iloc[0]
 _rows = []
 for _name, _cond in RULES.items():
-    _cc = rule_cc_fn(_memb_rules, giant_nodes, _cond, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/cc")
+    _rp = f"{OUT_PATH}/rules/{_slug(_name)}"
+    _kept = kept_fn(_memb_rules, _cond, spark=spark, write_path=f"{_rp}/kept")
+    _links = key_links_fn(_kept, spark=spark, write_path=f"{_rp}/key_links")
+    _kcc = key_cc_fn(_kept, _links, spark=spark, write_path=f"{_rp}/key_cc")
+    _cc = rule_cc_fn(_kept, _kcc, giant_nodes, spark=spark, write_path=f"{_rp}/cc")
     _sz = rule_sizes_fn(_cc, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/sizes")
     _s = _sz.agg(
         F.max("size").alias("largest"),
