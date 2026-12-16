@@ -82,9 +82,9 @@ OLD_MAX_FANOUT = 32
 # Node types counted per key (section 3 tables, and the conditions below): column n_<name> = nodes of these types
 # in the key. IDFA / AAID are counted for the tables only: their counts show no giant-vs-rest difference.
 COUNT_TYPES = {"TTD": ["TTD"], "ST": ["ST"], "IDFA": ["HARDWARE_IDFA"], "AAID": ["HARDWARE_ANDROID_AD_ID"]}
-# Each condition keeps the memberships where it is true (columns: see memberships_fn, plus n_<name>). RULES are
-# what gets run: each costs one connected-components run on the giant. Here one run with every condition applied
-# together.
+# Each condition keeps the memberships where it is true (columns: see memberships_fn, plus n_<name>). Every
+# condition gets a row in the cost table (each on its own, no connected components). RULES are what gets run: each
+# combines conditions by name and costs one connected-components run on the giant.
 CONDITIONS = {
     "any type < 4 per key": F.col("max_same_type") < 4,
     "HEM < 4 per key": F.col("n_hem") < 4,
@@ -96,11 +96,23 @@ CONDITIONS = {
     ),
     # id5 and tapad nodes are always in 1 key, so this only bites liid: a node in 2+ liid keys loses all of them.
     "liid node in < 2 keys": (F.col("source") != "liid") | (F.col("node_keys") < 2),
+    # The same, for MAIDs only (the top hubs are all MAIDs in 7-9 liid keys). Cost table only for now.
+    "liid MAID in < 2 keys": (F.col("source") != "liid") | (F.col("node_keys") < 2)
+                             | ~F.col("type").isin("HARDWARE_IDFA", "HARDWARE_ANDROID_AD_ID"),
     "TTD < 4 per key": F.col("n_TTD") < 4,
     "ST < 2 per key": F.col("n_ST") < 2,
+    # id5 only: TTD < 2 hits 25% of the giant's id5 keys vs 5% outside. For liid, 2+ TTD is normal (hits 92% vs 87%).
     "id5 key: TTD < 2": (F.col("source") != "id5") | (F.col("n_TTD") < 2),
+    # tapad's TTD signal is weak (19% of giant keys vs 10% outside). Cost table only for now.
+    "tapad key: TTD < 4": (F.col("source") != "tapad") | (F.col("n_TTD") < 4),
 }
-RULES = {"all rules": functools.reduce(lambda a, b: a & b, CONDITIONS.values())}
+# "any type < 4" and "TTD < 4" left out: alone they leave 72% / 32% of the giant's nodes with no link, and hit 37% /
+# 7% of keys outside the giant (all 7 together: 83% of the giant's nodes left alone, largest piece 36 nodes).
+RULE_SETS = {
+    "targeted + size caps": ["HEM < 4 per key", "liid node in < 2 keys", "ST < 2 per key", "id5 key: TTD < 2",
+                             "key size: tapad < 8, id5 < 12"],
+}
+RULES = {n: functools.reduce(lambda a, b: a & b, [CONDITIONS[c] for c in cs]) for n, cs in RULE_SETS.items()}
 
 _inputs = [RESULT_PATH] + ([OLD_RESULT_PATH] if OLD_RESULT_PATH else []) + [f"{BUILD_OUTPUT_PATH}/{v}_{t}" for v, _ in VIA_KEY_COLS for t in ("filtered_base", "fanout")]
 _missing = [p for p in _inputs if not _path_exists(p)]

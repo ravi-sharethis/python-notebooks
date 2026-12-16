@@ -1232,4 +1232,44 @@ One connected-components run on the giant (697.2M nodes) with all 7 rules applie
 
 **Reading.** The giant is gone, but the rules together are far too strict: most giant nodes lose every link and end up alone (fragmentation), and 42% of keys outside the giant would lose at least one membership. Likely drivers: "any type < 4" (drops ~61% of the giant's tapad keys, ~39% of its id5 keys) and "tapad < 8" (~55% of its tapad keys). Next: a per-condition cost table (each condition alone: keys hit, giant nodes losing all links, keys hit outside the giant), then loosen or drop the worst and rerun.
 
+**Size distribution (all 7 rules).** Largest component left: 36 nodes.
+
+| component size | components | giant nodes | % of giant |
+|---|---|---|---|
+| 1 (alone) | 580.3M | 580.3M | 83.2 |
+| 2 | 10.3M | 20.6M | 3.0 |
+| 3 | 9.2M | 27.7M | 4.0 |
+| 4 | 4.7M | 18.6M | 2.7 |
+| 5-9 | 7.2M | 45.0M | 6.5 |
+| 10-99 | 0.4M | 5.0M | 0.7 |
+
+**Each condition on its own** (no connected components; "lose all" = certainly left alone, a floor on the singleton share).
+
+| condition | giant keys hit | giant nodes lose all links | keys hit outside the giant |
+|---|---|---|---|
+| any type < 4 | 54.9% | 72.3% | 36.7% |
+| key size: tapad < 8, id5 < 12 | 20.2% | 34.4% | 13.7% |
+| TTD < 4 | 29.0% | 31.5% | 6.8% |
+| HEM < 4 | 4.9% | 8.5% | 3.4% |
+| liid node in < 2 keys | 38.9% | 7.7% | 5.1% |
+| ST < 2 | 5.8% | 6.6% | 1.0% |
+| id5 key: TTD < 2 | 7.3% | 6.5% | 3.1% |
+| all together | 74.9% | 82.2% | 42.3% |
+
+**Reading.** "Any type < 4" alone does most of the damage: keys with 4+ nodes of one type are common everywhere (giant vs rest was only 38% vs 28% for tapad), so it cuts normal people too. Size caps and TTD < 4 come next. The targeted rules (HEM, liid node, ST, id5 TTD) each strand under 10% and hit at most 5% outside the giant.
+
+**Next run (2026-12-16): one rule set, one connected-components run.**
+- **targeted + size caps:** HEM < 4, liid node in < 2 keys, ST < 2, id5 key: TTD < 2, tapad < 8, id5 < 12.
+- "Any type < 4" and "TTD < 4" dropped from the run (kept in the cost table). Added to the cost table only: "liid MAID in < 2 keys" (the liid node rule for MAIDs only) and "tapad key: TTD < 4".
+
+**Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
+
+| Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
+|---|---|---|---|---|
+| TTD < 2 | 25.5 / 5.2 / 4.9 | 56.2 / 29.6 / 1.9 | 92.4 / 86.6 / 1.1 | 62.6 / 20.9 / 3.0 |
+| TTD < 3 | 8.8 / 1.6 / 5.4 | 33.7 / 17.1 / 2.0 | 69.5 / 50.9 / 1.4 | 41.6 / 11.3 / 3.7 |
+| TTD < 4 | 3.5 / 0.7 / 5.3 | 19.2 / 10.2 / 1.9 | 53.3 / 33.0 / 1.6 | 29.0 / 6.8 / 4.2 |
+
+Normal TTD per key differs by source: outside the giant 80% of id5 keys have 0 TTD, liid keys typically have 2. So one threshold either cuts most liid keys (TTD < 3 hits 42% of the giant's keys, more than TTD < 4, which already stranded 32% of the giant's nodes) or misses id5. The all-sources ratio looks fine only because liid keys are both TTD-heavy and mostly in the giant; within liid the ratio is 1.1-1.6. Only id5 has a strong signal (ratio ~5), so the rule stays id5-only.
+
 **How connected components runs here.** GraphFrames killed the driver on the giant (even with a 96 GB driver, even on keys only). The notebook now runs its own: connected components on the kept keys only (nodes in 2+ kept keys link them), by min-label propagation with pointer jumping, each round saved to S3 so a restart resumes. Same components as the node + key graph (checked on toy data).
