@@ -1260,7 +1260,7 @@ One connected-components run on the giant (697.2M nodes) with all 7 rules applie
 
 **Next run (2026-12-16): one rule set, one connected-components run.**
 - **targeted + size caps:** HEM < 4, liid node in < 2 keys, ST < 2, id5 key: TTD < 2, tapad < 8, id5 < 12.
-- "Any type < 4" and "TTD < 4" dropped from the run (kept in the cost table). Added to the cost table only: "liid MAID in < 2 keys" (the liid node rule for MAIDs only) and "tapad key: TTD < 4".
+- "Any type < 4" and "TTD < 4" removed (their cost rows above are the record). Added to the cost table only: "liid MAID in < 2 keys" (the liid node rule for MAIDs only) and "tapad key: TTD < 3" (34% of the giant's tapad keys vs 17% outside). No generic TTD row: see below.
 
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 

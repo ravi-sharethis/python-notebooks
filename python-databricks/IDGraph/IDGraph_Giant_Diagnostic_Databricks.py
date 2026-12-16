@@ -86,7 +86,6 @@ COUNT_TYPES = {"TTD": ["TTD"], "ST": ["ST"], "IDFA": ["HARDWARE_IDFA"], "AAID": 
 # condition gets a row in the cost table (each on its own, no connected components). RULES are what gets run: each
 # combines conditions by name and costs one connected-components run on the giant.
 CONDITIONS = {
-    "any type < 4 per key": F.col("max_same_type") < 4,
     "HEM < 4 per key": F.col("n_hem") < 4,
     # liid uncapped beyond MAX_FANOUT: liid keys of every size are equally often in the giant.
     "key size: tapad < 8, id5 < 12": (
@@ -99,15 +98,15 @@ CONDITIONS = {
     # The same, for MAIDs only (the top hubs are all MAIDs in 7-9 liid keys). Cost table only for now.
     "liid MAID in < 2 keys": (F.col("source") != "liid") | (F.col("node_keys") < 2)
                              | ~F.col("type").isin("HARDWARE_IDFA", "HARDWARE_ANDROID_AD_ID"),
-    "TTD < 4 per key": F.col("n_TTD") < 4,
     "ST < 2 per key": F.col("n_ST") < 2,
     # id5 only: TTD < 2 hits 25% of the giant's id5 keys vs 5% outside. For liid, 2+ TTD is normal (hits 92% vs 87%).
     "id5 key: TTD < 2": (F.col("source") != "id5") | (F.col("n_TTD") < 2),
-    # tapad's TTD signal is weak (19% of giant keys vs 10% outside). Cost table only for now.
-    "tapad key: TTD < 4": (F.col("source") != "tapad") | (F.col("n_TTD") < 4),
+    # tapad's TTD signal is weak (34% of giant keys vs 17% outside). Cost table only for now.
+    "tapad key: TTD < 3": (F.col("source") != "tapad") | (F.col("n_TTD") < 3),
 }
-# "any type < 4" and "TTD < 4" left out: alone they leave 72% / 32% of the giant's nodes with no link, and hit 37% /
-# 7% of keys outside the giant (all 7 together: 83% of the giant's nodes left alone, largest piece 36 nodes).
+# Removed after the 2026-12-14 cost table: "any type < 4" and "TTD < 4 per key". Alone they leave 72% / 32% of the
+# giant's nodes with no link, and hit 37% / 7% of keys outside the giant (all 7 together: 83% of the giant's nodes
+# left alone, largest piece 36 nodes). No generic TTD condition: 2+ TTD is normal for liid keys (journal sec 18).
 RULE_SETS = {
     "targeted + size caps": ["HEM < 4 per key", "liid node in < 2 keys", "ST < 2 per key", "id5 key: TTD < 2",
                              "key size: tapad < 8, id5 < 12"],
