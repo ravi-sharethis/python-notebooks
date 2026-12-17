@@ -107,9 +107,13 @@ CONDITIONS = {
 # Removed after the 2026-12-14 cost table: "any type < 4" and "TTD < 4 per key". Alone they leave 72% / 32% of the
 # giant's nodes with no link, and hit 37% / 7% of keys outside the giant (all 7 together: 83% of the giant's nodes
 # left alone, largest piece 36 nodes). No generic TTD condition: 2+ TTD is normal for liid keys (journal sec 18).
+_TARGETED = ["HEM < 4 per key", "liid node in < 2 keys", "ST < 2 per key", "id5 key: TTD < 2"]
+# "targeted + size caps" (2026-12-16): giant gone (every piece < 100 nodes) but 57% of its nodes left alone, and the
+# size caps alone strand 34%. "targeted" tests whether the giant still breaks without them. The finished run is read
+# back from S3, so it only adds its row to the table.
 RULE_SETS = {
-    "targeted + size caps": ["HEM < 4 per key", "liid node in < 2 keys", "ST < 2 per key", "id5 key: TTD < 2",
-                             "key size: tapad < 8, id5 < 12"],
+    "targeted": _TARGETED,
+    "targeted + size caps": _TARGETED + ["key size: tapad < 8, id5 < 12"],
 }
 RULES = {n: functools.reduce(lambda a, b: a & b, [CONDITIONS[c] for c in cs]) for n, cs in RULE_SETS.items()}
 

@@ -1262,6 +1262,19 @@ One connected-components run on the giant (697.2M nodes) with all 7 rules applie
 - **targeted + size caps:** HEM < 4, liid node in < 2 keys, ST < 2, id5 key: TTD < 2, tapad < 8, id5 < 12.
 - "Any type < 4" and "TTD < 4" removed (their cost rows above are the record). Added to the cost table only: "liid MAID in < 2 keys" (the liid node rule for MAIDs only) and "tapad key: TTD < 3" (34% of the giant's tapad keys vs 17% outside). No generic TTD row: see below.
 
+**Result: targeted + size caps (run 2026-12-16).** Connected components settled in 12 rounds. The giant is gone: every piece is under 100 nodes. Where the giant's 697M nodes went:
+
+| Component size | Share of giant nodes |
+|---|---|
+| alone (1) | 57.2% (398M) |
+| 2-4 | 10.5% |
+| 5-9 | 15.0% |
+| 10-99 | 17.3% |
+
+Better than all 7 rules (83% alone) but still too many nodes left with no link. Cost-table rows from this run: "liid MAID in < 2 keys" hits only 2.1% of the giant's keys (vs 38.9% for all liid nodes), so most liid nodes in 2+ liid keys are not MAIDs; keep the general rule. "tapad key: TTD < 3" strands 16% of the giant's nodes; leave it out. The size caps strand the most of the five (34%).
+
+**Next run (2026-12-17): "targeted" (HEM < 4, liid node in < 2 keys, ST < 2, id5 key: TTD < 2) without the size caps.** The giant broke into pieces far below 100K, so there is room to loosen: does it still break without the caps, with fewer nodes left alone?
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
