@@ -116,6 +116,8 @@ RULE_SETS = {
     "targeted + size caps": _TARGETED + ["key size: tapad < 8, id5 < 12"],
 }
 RULES = {n: functools.reduce(lambda a, b: a & b, [CONDITIONS[c] for c in cs]) for n, cs in RULE_SETS.items()}
+# Section 5b looks inside the pieces this rule set breaks the giant into ("" skips it). Must be in RULE_SETS.
+INSPECT_RULE = "targeted"
 
 _inputs = [RESULT_PATH] + ([OLD_RESULT_PATH] if OLD_RESULT_PATH else []) + [f"{BUILD_OUTPUT_PATH}/{v}_{t}" for v, _ in VIA_KEY_COLS for t in ("filtered_base", "fanout")]
 _missing = [p for p in _inputs if not _path_exists(p)]
@@ -476,6 +478,7 @@ if RULES:
     _hit_counts = _hits.agg(F.count("*").alias("n"), *[F.sum(f"hit_{_slug(n)}").alias(n) for n in RULES]).toPandas().iloc[0]
 _rows = []
 _size_dists = {}
+_rule_out = {}  # rule -> (kept, cc, sizes), for section 5b
 for _name, _cond in RULES.items():
     _rp = f"{OUT_PATH}/rules/{_slug(_name)}"
     _kept = kept_fn(_memb_rules, _cond, spark=spark, write_path=f"{_rp}/kept")
@@ -483,6 +486,7 @@ for _name, _cond in RULES.items():
     _kcc = key_cc_fn(_kept, _links, spark=spark, write_path=f"{_rp}/key_cc")
     _cc = rule_cc_fn(_kept, _kcc, giant_nodes, spark=spark, write_path=f"{_rp}/cc")
     _sz = rule_sizes_fn(_cc, spark=spark, write_path=f"{OUT_PATH}/rules/{_slug(_name)}/sizes")
+    _rule_out[_name] = (_kept, _cc, _sz)
     _s = _sz.agg(
         F.max("size").alias("largest"),
         F.sum(F.when(F.col("size") >= GIANT_MIN_SIZE, F.col("size")).otherwise(0)).alias("in_giants"),
@@ -509,6 +513,60 @@ for _name, _cond in RULES.items():
 rules_table = pd.DataFrame(_rows)
 _show(rules_table.round(2), f"rules on the giant ({GIANT_NODES / 1e6:,.1f}M nodes): % of giant nodes; "
                             "rest_keys_hit_pct = keys outside the giant with a membership the rule drops")
+
+# COMMAND ----------
+
+# MAGIC %md ## 5b. Inside the pieces: what holds each component of INSPECT_RULE together
+# MAGIC Per component (2+ nodes): person IDs per source and nodes per type. A component with 2+ person IDs of one
+# MAGIC source joins people that source kept apart (e.g. two id5 person IDs linked through a tapad person ID).
+
+# COMMAND ----------
+
+@stage_dataframe(write_format="parquet")
+def node_types_fn(memb_df, spark=None, write_path=None):
+    return memb_df.filter(F.col("giant")).select("node_id", "type").distinct()
+
+
+@stage_dataframe(write_format="parquet")
+def comp_keys_fn(kept_df, cc_df, spark=None, write_path=None):
+    # Person IDs per source in each component.
+    src = F.split(F.col("key_v"), ":").getItem(1)
+    return (kept_df.join(cc_df, on="node_id").select("component", "key_v", src.alias("source")).distinct()
+            .groupBy("component").pivot("source", [v for v, _ in VIA_KEY_COLS]).count().fillna(0))
+
+
+@stage_dataframe(write_format="parquet")
+def comp_types_fn(cc_df, sizes_df, node_types_df, types, spark=None, write_path=None):
+    # Nodes per type in each component of 2+ nodes.
+    return (cc_df.join(sizes_df.filter(F.col("size") >= 2), on="component").join(node_types_df, on="node_id")
+            .groupBy("component", "size").pivot("type", types).count().fillna(0))
+
+
+@stage_dataframe(write_format="parquet")
+def comp_profile_fn(comp_types_df, comp_keys_df, spark=None, write_path=None):
+    return comp_types_df.join(comp_keys_df, on="component", how="left").fillna(0)
+
+
+if INSPECT_RULE:
+    _rp = f"{OUT_PATH}/rules/{_slug(INSPECT_RULE)}"
+    _kept, _cc, _sz = _rule_out[INSPECT_RULE]
+    node_types = node_types_fn(memberships, spark=spark, write_path=f"{OUT_PATH}/node_types")
+    _tlist = sorted(r["type"] for r in node_types.select("type").distinct().collect())
+    _ck = comp_keys_fn(_kept, _cc, spark=spark, write_path=f"{_rp}/comp_keys")
+    _ct = comp_types_fn(_cc, _sz, node_types, _tlist, spark=spark, write_path=f"{_rp}/comp_types")
+    comp_profile = comp_profile_fn(_ct, _ck, spark=spark, write_path=f"{_rp}/comp_profile")
+    _srcs = [v for v, _ in VIA_KEY_COLS]
+    _sb = _bucket("size", [2, 5, 10, 20, 50, 100])
+    _prof = comp_profile.groupBy(_sb.alias("size")).agg(
+        F.count("*").alias("components"),
+        *[F.avg(v).alias(f"avg_{v}_ids") for v in _srcs],
+        *[(100 * F.avg((F.col(v) >= 2).cast("int"))).alias(f"pct_2plus_{v}_ids") for v in _srcs],
+        *[(100 * F.sum(t) / F.sum("size")).alias(f"{t}_pct") for t in _tlist],
+    ).toPandas().pipe(_by_bucket, ["size"])
+    _show(_prof.round(2), f"{INSPECT_RULE}: components by size -- avg person IDs per source, % with 2+ person IDs "
+                          "of one source, node type mix (% of nodes)")
+    _top = comp_profile.orderBy(F.desc("size")).limit(10).toPandas()
+    _show(_top[["size"] + _srcs + _tlist], f"{INSPECT_RULE}: 10 largest components -- person IDs per source, nodes per type")
 
 # COMMAND ----------
 
@@ -603,7 +661,8 @@ if OLD_RESULT_PATH:
 
 _csv = ([("giant_types", _types)] + ([("rule_costs", rule_costs)] if _COST else [])
         + [(f"sizes_{_slug(_n)}", _d) for _n, _d in _size_dists.items()] + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
-        + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)])
+        + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)]
+        + ([(f"profile_{_slug(INSPECT_RULE)}", _prof)] if INSPECT_RULE else []))
 if OLD_RESULT_PATH:
     _csv += [("old_giant_types", _ot_out.reset_index()), ("old_giant_node_keys", _od)]
 for _name, _df in _csv:

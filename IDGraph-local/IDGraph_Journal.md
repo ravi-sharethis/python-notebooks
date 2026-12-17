@@ -1275,6 +1275,15 @@ Better than all 7 rules (83% alone) but still too many nodes left with no link. 
 
 **Next run (2026-12-17): "targeted" (HEM < 4, liid node in < 2 keys, ST < 2, id5 key: TTD < 2) without the size caps.** The giant broke into pieces far below 100K, so there is room to loosen: does it still break without the caps, with fewer nodes left alone?
 
+**Result: targeted (run 2026-12-17).** 18 rounds. The giant still breaks without the size caps, and strands about half as many nodes.
+
+| Rule set | Largest | Pieces 100K+ | Giant nodes left alone | New components (2+ nodes) | Keys outside the giant hit |
+|---|---|---|---|---|---|
+| **targeted** | **334** | 0 | **31.6%** (220M) | 45.8M | **12.1%** |
+| targeted + size caps | 98 | 0 | 57.2% (398M) | 50.7M | 22.7% |
+
+Where the giant's nodes go under "targeted": alone 31.6%, 2-4 6.5%, 5-9 11.6%, 10-99 49.8%, 100-334 0.6%. **Decision: "targeted" is the rule set; the size caps only add cost.** Open question: are the 10-99 node pieces (half the giant) real people or still mixed? Size can't tell. Next: section 5b profiles them (person IDs per source, node type mix: a piece with 2+ person IDs of one source joins people that source kept apart), then the labels (graph eval notebook) judge exact / mixed / fragmented. The 10 largest components are all labelled k:key:id5:...: the label is the smallest key name and "id5" sorts first, so it says nothing about id5.
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
