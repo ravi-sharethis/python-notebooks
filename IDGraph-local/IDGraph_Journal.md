@@ -1284,6 +1284,21 @@ Better than all 7 rules (83% alone) but still too many nodes left with no link. 
 
 Where the giant's nodes go under "targeted": alone 31.6%, 2-4 6.5%, 5-9 11.6%, 10-99 49.8%, 100-334 0.6%. **Decision: "targeted" is the rule set; the size caps only add cost.** Open question: are the 10-99 node pieces (half the giant) real people or still mixed? Size can't tell. Next: section 5b profiles them (person IDs per source, node type mix: a piece with 2+ person IDs of one source joins people that source kept apart), then the labels (graph eval notebook) judge exact / mixed / fragmented. The 10 largest components are all labelled k:key:id5:...: the label is the smallest key name and "id5" sorts first, so it says nothing about id5.
 
+**Inside the "targeted" pieces (section 5b, run 2026-12-18).** "Bridged" = the piece has 2+ person IDs of one source, e.g. id5 person A and id5 person B joined because a tapad person ID holds nodes of both: id5 kept them apart, tapad or liid joined them.
+
+| Size | Components | ~Share of giant nodes | 2+ id5 IDs | 2+ tapad IDs | 2+ liid IDs |
+|---|---|---|---|---|---|
+| 2-4 | 16.1M | 6.5% | 0% | 0% | 0% |
+| 5-9 | 11.9M | 11.6% | 1% | 1% | 0.3% |
+| 10-19 | 11.8M | ~24% | 12% | 9% | 2% |
+| 20-49 | 5.4M | ~23% | 52% | 68% | 19% |
+| 50-99 | 0.55M | ~5% | 92% | 100% | 67% |
+| 100+ | 33K | 0.6% | 100% | 100% | 95% |
+
+Under 20 nodes a piece is almost always one person ID per source (the shape of one person); from 20 up most pieces chain several person IDs of one source. The largest (334 nodes) chains 21 id5 + 22 tapad + 11 liid person IDs. Small pieces are TTD-heavy (60% of nodes); big ones ID5_UID (39%) and MAIDs (25%). Bridging alone does not prove mixing: id5 can split one real person into two person IDs, and then the bridge is right.
+
+**Next: section 5c** judges the pieces with Affinity labels (exact / fragmented / mixed / both, same definitions as the graph eval), split into bridged vs not bridged by size, against IDGraph5 components outside the giant of the same size as the baseline. Done in the diagnostic, not the graph eval notebook: the eval needs the whole graph rewritten as one node table plus new link files; 5c needs only the labelled nodes' components. If bridged pieces are mixed, the next rule targets the bridge nodes; if they are exact, the bridges fix id5/tapad splits and "targeted" stands.
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |

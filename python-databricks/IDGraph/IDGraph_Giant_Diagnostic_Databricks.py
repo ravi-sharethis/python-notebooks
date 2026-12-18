@@ -78,6 +78,11 @@ TOP_HUBS = 20
 # The looser build to compare with (IDGraph4 = 32/10); "" skips section 6.
 OLD_RESULT_PATH = "s3://data-science-research/ravi/IDGraph4/cc_output/result"
 OLD_MAX_FANOUT = 32
+# Affinity matches (labels only, never used to link), for section 5c; [] skips it. Same sets as the graph eval.
+LABEL_PATHS = [
+    f"{GRAPH_ROOT}/component_quality/tune/matched_nodes",
+    f"{GRAPH_ROOT}/component_quality/holdout/matched_nodes",
+]
 
 # Node types counted per key (section 3 tables, and the conditions below): column n_<name> = nodes of these types
 # in the key. IDFA / AAID are counted for the tables only: their counts show no giant-vs-rest difference.
@@ -119,7 +124,7 @@ RULES = {n: functools.reduce(lambda a, b: a & b, [CONDITIONS[c] for c in cs]) fo
 # Section 5b looks inside the pieces this rule set breaks the giant into ("" skips it). Must be in RULE_SETS.
 INSPECT_RULE = "targeted"
 
-_inputs = [RESULT_PATH] + ([OLD_RESULT_PATH] if OLD_RESULT_PATH else []) + [f"{BUILD_OUTPUT_PATH}/{v}_{t}" for v, _ in VIA_KEY_COLS for t in ("filtered_base", "fanout")]
+_inputs = [RESULT_PATH] + ([OLD_RESULT_PATH] if OLD_RESULT_PATH else []) + LABEL_PATHS + [f"{BUILD_OUTPUT_PATH}/{v}_{t}" for v, _ in VIA_KEY_COLS for t in ("filtered_base", "fanout")]
 _missing = [p for p in _inputs if not _path_exists(p)]
 assert not _missing, f"missing inputs: {_missing}"
 print(f"giant diagnostic on {GRAPH_ROOT} (fan-out cap {MAX_FANOUT}), {len(RULES)} rules -> {OUT_PATH}")
@@ -570,6 +575,78 @@ if INSPECT_RULE:
 
 # COMMAND ----------
 
+# MAGIC %md ## 5c. Are the pieces real people? Affinity labels on the pieces of INSPECT_RULE
+# MAGIC Same four states as the graph eval, on every piece with 2+ labelled nodes (judged):
+# MAGIC - **exact**: one person, and all of their labelled nodes are here
+# MAGIC - **fragmented**: one person, but some of their nodes are in other components
+# MAGIC - **mixed**: 2+ persons, none of them also elsewhere
+# MAGIC - **both**: 2+ persons, and at least one also sits elsewhere
+# MAGIC
+# MAGIC "Elsewhere" is counted on the whole graph: the giant's nodes in their new pieces (singletons included), every
+# MAGIC other node in its IDGraph5 component. `bridged` = the piece has 2+ person IDs of one source (section 5b).
+# MAGIC Rows "rest" = IDGraph5 components outside the giant, same sizes, as the baseline.
+
+# COMMAND ----------
+
+
+@stage_dataframe(write_format="parquet")
+def node_labels_fn(label_dfs, spark=None, write_path=None):
+    # A node is labelled when it matches exactly one person, and the same one in every label set.
+    labels = None
+    for m in label_dfs:
+        m = m.filter(F.size("afs_ids") == 1).select("node_id", F.col("afs_ids")[0].cast("string").alias("afs_id"))
+        labels = m if labels is None else labels.unionByName(m)
+    return (labels.groupBy("node_id").agg(F.min("afs_id").alias("afs_id"), F.countDistinct("afs_id").alias("n"))
+            .filter(F.col("n") == 1).drop("n"))
+
+
+@stage_dataframe(write_format="parquet", partitionby=["giant"])
+def label_comps_fn(labels_df, result_df, cc_df, sizes_df, spark=None, write_path=None):
+    # Each labelled node's component on the whole graph: its new piece if it was in the giant, else its IDGraph5 one.
+    new = cc_df.join(sizes_df, on="component").select("node_id", F.col("component").alias("new_comp"),
+                                                       F.col("size").alias("new_size"))
+    old = result_df.select(F.col("id").alias("node_id"), F.col("component").cast("string").alias("old_comp"),
+                           F.col("component_size").alias("old_size"))
+    return (labels_df.join(old, on="node_id").join(new, on="node_id", how="left")
+            .select("node_id", "afs_id", F.col("new_comp").isNotNull().alias("giant"),
+                    F.coalesce("new_comp", F.concat(F.lit("o:"), F.col("old_comp"))).alias("component"),
+                    F.coalesce("new_size", "old_size").alias("size")))
+
+
+@stage_dataframe(write_format="parquet")
+def piece_states_fn(label_comps_df, profile_df, spark=None, write_path=None):
+    spread = label_comps_df.groupBy("afs_id").agg(F.countDistinct("component").alias("n_spread"))
+    per = (label_comps_df.filter((F.col("size") >= 2) & (F.col("size") < GIANT_MIN_SIZE)).join(spread, on="afs_id")
+           .groupBy("component", "giant", "size").agg(
+               F.count("*").alias("n_single"), F.countDistinct("afs_id").alias("n_afs"),
+               F.max((F.col("n_spread") >= 2).cast("int")).alias("incomplete")))
+    bridged = profile_df.select("component", F.greatest(*[F.col(v) >= 2 for v, _ in VIA_KEY_COLS]).alias("bridged"))
+    return per.join(bridged, on="component", how="left")
+
+
+if INSPECT_RULE and LABEL_PATHS:
+    _kept, _cc, _sz = _rule_out[INSPECT_RULE]
+    node_labels = node_labels_fn([_read(p) for p in LABEL_PATHS], spark=spark, write_path=f"{OUT_PATH}/node_labels")
+    _lc = label_comps_fn(node_labels, result, _cc, _sz, spark=spark, write_path=f"{_rp}/label_comps"
+                         ).withColumn("giant", F.col("giant").cast("boolean"))
+    piece_states = piece_states_fn(_lc, comp_profile, spark=spark, write_path=f"{_rp}/piece_states")
+    _state = (F.when(F.col("n_afs") >= 2, F.when(F.col("incomplete") == 1, "both").otherwise("mixed"))
+              .otherwise(F.when(F.col("incomplete") == 1, "fragmented").otherwise("exact")))
+    _ps = (piece_states.filter(F.col("n_single") >= 2)
+           .select(F.when(F.col("giant"), F.when(F.col("bridged"), "giant piece, bridged")
+                          .otherwise("giant piece, not bridged")).otherwise("rest").alias("group"),
+                   _bucket("size", [2, 5, 10, 20, 50, 100]).alias("size"), _state.alias("state"))
+           .groupBy("group", "size").pivot("state", ["exact", "fragmented", "mixed", "both"]).count().fillna(0)
+           .toPandas())
+    _n = _ps[["exact", "fragmented", "mixed", "both"]].sum(axis=1)
+    piece_states_table = _ps[["group", "size"]].assign(
+        judged=_n, **{f"{c}_pct": 100 * _ps[c] / _n for c in ["exact", "fragmented", "mixed", "both"]}
+    ).pipe(_by_bucket, ["group", "size"])
+    _show(piece_states_table.round(1), f"{INSPECT_RULE}: judged pieces (2+ labelled nodes) by state -- giant pieces "
+                                       "split by bridged (2+ person IDs of one source), rest = IDGraph5 outside the giant")
+
+# COMMAND ----------
+
 # MAGIC %md ## 6. The 32/10 giant: core still in the 16/6 giant vs the part that fell off
 # MAGIC Memberships at the OLD_MAX_FANOUT cap, for the 32/10 giant's nodes only. Keys of 2 .. MAX_FANOUT nodes are
 # MAGIC wholly core or wholly fell off; only the bigger keys the tighter cap removed can span both.
@@ -662,7 +739,8 @@ if OLD_RESULT_PATH:
 _csv = ([("giant_types", _types)] + ([("rule_costs", rule_costs)] if _COST else [])
         + [(f"sizes_{_slug(_n)}", _d) for _n, _d in _size_dists.items()] + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
         + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)]
-        + ([(f"profile_{_slug(INSPECT_RULE)}", _prof)] if INSPECT_RULE else []))
+        + ([(f"profile_{_slug(INSPECT_RULE)}", _prof)] if INSPECT_RULE else [])
+        + ([(f"states_{_slug(INSPECT_RULE)}", piece_states_table)] if INSPECT_RULE and LABEL_PATHS else []))
 if OLD_RESULT_PATH:
     _csv += [("old_giant_types", _ot_out.reset_index()), ("old_giant_node_keys", _od)]
 for _name, _df in _csv:
