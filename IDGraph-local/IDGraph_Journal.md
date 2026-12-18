@@ -1299,6 +1299,23 @@ Under 20 nodes a piece is almost always one person ID per source (the shape of o
 
 **Next: section 5c** judges the pieces with Affinity labels (exact / fragmented / mixed / both, same definitions as the graph eval), split into bridged vs not bridged by size, against IDGraph5 components outside the giant of the same size as the baseline. Done in the diagnostic, not the graph eval notebook: the eval needs the whole graph rewritten as one node table plus new link files; 5c needs only the labelled nodes' components. If bridged pieces are mixed, the next rule targets the bridge nodes; if they are exact, the bridges fix id5/tapad splits and "targeted" stands.
 
+**Result: section 5c, Affinity labels on the "targeted" pieces (run 2026-12-18).** Judged = 2+ labelled nodes (a labelled node = matched by Affinity to exactly one person, the same in tune and holdout). One person (exact + fragmented) / 2+ persons (mixed + both), % of judged pieces:
+
+| Size | Giant, bridged | Giant, not bridged | Rest of IDGraph5 (baseline) |
+|---|---|---|---|
+| 2-4 | 67 / 33 (55 pieces) | 55 / 45 | 57 / 43 |
+| 5-9 | 48 / 52 | 46 / 54 | 46 / 54 |
+| 10-19 | 37 / 63 | 37 / 63 | 38 / 62 |
+| 20-49 | 23 / 77 | 27 / 73 | 28 / 72 |
+| 50-99 | 10 / 90 | - | 11 / 89 |
+| 100+ | 4 / 96 | - | 3 / 97 |
+
+Full states (exact / fragmented / mixed / both), e.g. 20-49: bridged 5.9 / 17.0 / 4.1 / 73.0, not bridged 5.8 / 20.7 / 3.1 / 70.4, rest 7.6 / 20.1 / 5.0 / 67.3.
+
+**Reading.** At every size the giant's pieces match components that were never in the giant, bridged or not. So "targeted" does not make worse pieces, and the bridges are not the problem: no rule on bridge nodes. Quality falls with size everywhere (50+ nodes: ~90% "both" in the rest of the graph too), so big components are a whole-graph question, not a giant leftover. ~2M of the 45.8M pieces are judged; the baseline is judged the same way.
+
+**Decision (2026-12-18): "targeted" (HEM < 4, liid node in < 2 keys, ST < 2, id5 key: TTD < 2) is the giant fix.** Cost: 31.6% of the giant's nodes left alone; 12.1% of keys outside the giant hit if applied to the whole graph. Open: apply it in the full build (outside the giant too), and what to do about 20+ node components in general.
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
