@@ -1339,6 +1339,49 @@ All 45.8M pieces: exact 6.0M (13.1%), fragmented 18.4M (40.2%), mixed 1.7M (3.6%
 
 **Full build: IDGraph5_targeted (2026-12-21).** New notebook `IDGraph_Build_Targeted_Databricks.py`, not the build notebook (its committed config is the old IDGraph3 32/10, not the 16/6 that made IDGraph5). It reads IDGraph5's per-source filtered_base and fanout (keys of 2-16 nodes, minus the denylist), applies the four "targeted" rules to every membership on the whole graph (key stats counted before any drop), and runs connected components on the kept keys as in the diagnostic (no edges table, no GraphFrames). Outputs under `s3://data-science-research/ravi/IDGraph5_targeted/`: build_output/via_keys (kept memberships), cc_output/result (delta: id, type, component, component_size; every node of node_types, singletons included), a before/after table by component size, and eval_pairs/sample15/pairs_<source> for the graph eval. Toy-checked against a plain union-find of the kept memberships (identical components, sizes and eval pairs). The graph eval notebook now picks NODES_PATH and LINK_PATHS from GRAPH_NAME (IDGraph5 or IDGraph5_targeted). Next: run the build, then the graph eval with GRAPH_NAME = IDGraph5_targeted and MODEL_PATH = IDGraph5's states_model, and compare with IDGraph5 (45.2M exact / 139.0M fragmented / 10.4M mixed / 115.5M both).
 
+**Result: IDGraph5_targeted built and evaluated (2026-12-21).** Build: CC converged in 18 rounds; the giant is gone and the 10 largest components (334, 329, 328, ...) are exactly the diagnostic's, so the two notebooks agree.
+
+Memberships the rules drop, and keys that lose at least one, by source:
+
+| Source | Memberships (M) | Dropped | Keys hit |
+|---|---|---|---|
+| id5 | 1,043 | 15.8% | 8.0% |
+| tapad | 1,235 | 19.1% | 13.2% |
+| liid | 569 | 50.4% | 78.0% |
+
+liid takes the hit through "liid node in < 2 keys": most liid keys hold at least one node that is also in another liid key.
+
+Components by size, % of all 4.9B nodes:
+
+| Size | IDGraph5 | IDGraph5_targeted |
+|---|---|---|
+| alone | 49.2% (2,418M) | 58.9% (2,894M) |
+| 2-4 | 10.1% | 11.3% |
+| 5-9 | 9.5% | 10.7% |
+| 10-19 | 10.0% | 12.2% |
+| 20-49 | 5.2% | 6.0% |
+| 50-99 | 1.3% | 0.9% |
+| 100-999 | 0.5% | 0.08% |
+| giant (100K+) | 14.2% | 0 |
+
+Components of 2+ nodes 310M -> 350M. Nodes left alone +476M: ~220M from the giant (as the diagnostic showed), ~256M from components outside it.
+
+Graph eval, IDGraph5's states model on both graphs (one scale). Expected states, components of 2 .. 100K nodes (IDGraph5's numbers exclude the giant):
+
+| | IDGraph5 | IDGraph5_targeted | Change |
+|---|---|---|---|
+| exact | 45.2M (14.6%) | 51.0M (14.6%) | +5.8M |
+| fragmented | 139.0M (44.8%) | 157.5M (45.0%) | +18.5M |
+| mixed | 10.4M (3.4%) | 11.6M (3.3%) | +1.2M |
+| both | 115.5M (37.2%) | 129.8M (37.1%) | +14.3M |
+| all | 310.1M | 350.0M | +39.9M |
+
+Actual states, judged components (labels, not the model), exact / fragmented / mixed / both: IDGraph5 10.6 / 27.2 / 4.7 / 57.6; IDGraph5_targeted 10.5 / 29.7 / 3.8 / 56.0. The model's check on IDGraph5_targeted: predicted 10.9 / 30.6 / 4.1 / 54.4 vs actual 10.5 / 29.7 / 3.8 / 56.0.
+
+**Reading.** Same quality mix as IDGraph5, now covering the 697M nodes that were the giant (45.8M ordinary-quality pieces), and slightly less mixing (mixed 4.7 -> 3.8, both 57.6 -> 56.0). The cost is fragmentation: fragmented 27.2 -> 29.7, because 476M more nodes are alone. Outside the giant the trade is about even: subtracting the giant pieces' 5d scores (approximate: different samples), the rules removed ~5M "both" components there, exact unchanged, for ~256M more nodes alone.
+
+**Option not yet built: rules on the giant only.** Build IDGraph5's components first, apply the rules only to the giant's memberships, keep the rest as built. The giant still breaks the same way; the ~256M extra lone nodes outside it are never made, so fragmentation stays near IDGraph5; the small drop in mixing outside the giant is given up.
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
