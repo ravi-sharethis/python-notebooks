@@ -83,6 +83,10 @@ LABEL_PATHS = [
     f"{GRAPH_ROOT}/component_quality/tune/matched_nodes",
     f"{GRAPH_ROOT}/component_quality/holdout/matched_nodes",
 ]
+# Section 5d: the states model of the graph eval notebook run on IDGraph5 (states_model + states_model_vocab), and
+# that run's per-component scores as the baseline. Section 5d is skipped until the model exists.
+EVAL_ROOT = "s3://data-science-research/ravi/IDGraph_eval/IDGraph5/sample15"
+EVAL_SAMPLE_PCT = 15  # must match EVAL_ROOT: the same pieces-sample hash as the eval
 
 # Node types counted per key (section 3 tables, and the conditions below): column n_<name> = nodes of these types
 # in the key. IDFA / AAID are counted for the tables only: their counts show no giant-vs-rest difference.
@@ -647,6 +651,115 @@ if INSPECT_RULE and LABEL_PATHS:
 
 # COMMAND ----------
 
+# MAGIC %md ## 5d. Purity model: expected exact / fragmented / mixed / both for the pieces of INSPECT_RULE
+# MAGIC The graph eval's states model (fit on IDGraph5) scores every sampled piece, labelled or not, from the same
+# MAGIC features as in the eval: the links its sources provided (each pair once, with all its sources), its node
+# MAGIC tokens, and log2 size. Links = pairs of nodes sharing a kept key (the graph after the rule). Baseline = the
+# MAGIC eval's scores of IDGraph5 components, same sizes. Expected count per state = summed probabilities.
+
+# COMMAND ----------
+
+from pyspark.ml import PipelineModel
+from pyspark.ml.functions import array_to_vector, vector_to_array
+
+EVAL_STATES = ["exact", "fragmented", "mixed", "both"]
+_TYPE_SHORT = {"HEM_MD5": "HEM", "HARDWARE_IDFA": "IDFA", "HARDWARE_ANDROID_AD_ID": "AAID"}
+_type_short_map = F.create_map(*[F.lit(x) for kv in _TYPE_SHORT.items() for x in kv])
+
+
+def _short_type(col):
+    # As in the graph eval: node_id is "<type>:<value>".
+    t = F.substring_index(F.col(col), ":", 1)
+    return F.coalesce(_type_short_map[t], t)
+
+
+def _in_eval_sample(col):
+    # The graph eval's sample hash: whole pieces are kept.
+    return F.pmod(F.xxhash64(F.lit("sample"), F.col(col)), F.lit(100)) < F.lit(EVAL_SAMPLE_PCT)
+
+
+@stage_dataframe(write_format="parquet")
+def piece_links_fn(kept_df, cc_df, sizes_df, spark=None, write_path=None):
+    # Sampled pieces of 2+ nodes: each pair sharing a kept key, once, with every source that keys it.
+    comp = cc_df.join(sizes_df.filter(F.col("size") >= 2), on="component").filter(_in_eval_sample("component"))
+    m = kept_df.join(comp.select("node_id", "component"), on="node_id").select(
+        "node_id", "key_v", "component", F.split(F.col("key_v"), ":").getItem(1).alias("source"))
+    a = m.select(F.col("node_id").alias("node_a"), "key_v", "component", "source")
+    b = m.select(F.col("node_id").alias("node_b"), "key_v")
+    type_pair = F.concat_ws("-", F.array_sort(F.array(_short_type("node_a"), _short_type("node_b"))))
+    return (a.join(b, on="key_v").filter(F.col("node_a") < F.col("node_b"))
+            .groupBy("component", "node_a", "node_b").agg(F.array_sort(F.collect_set("source")).alias("sources"))
+            .withColumn("cls", F.concat(F.lit("link "), F.concat_ws("+", "sources"), F.lit(" "), type_pair)))
+
+
+@stage_dataframe(write_format="parquet")
+def piece_tokens_fn(cc_df, sizes_df, links_df, states_df, spark=None, write_path=None):
+    # Token counts per piece, as the graph eval's comp_tokens_fn, plus its labels (n_single, n_afs, incomplete).
+    comp = cc_df.join(sizes_df.filter(F.col("size") >= 2), on="component").filter(_in_eval_sample("component"))
+    ends = links_df.select(F.explode(F.array("node_a", "node_b")).alias("node_id"), "sources")
+    node_src = ends.select("node_id", F.explode("sources").alias("source")).groupBy("node_id").agg(
+        F.concat_ws("+", F.array_sort(F.collect_set("source"))).alias("src"))
+    node_tok = comp.join(node_src, on="node_id", how="left").select(
+        "component", F.concat(F.lit("node "), F.coalesce("src", F.lit("")), F.lit(":"), _short_type("node_id")).alias("token"))
+    toks = node_tok.unionByName(links_df.select("component", F.col("cls").alias("token")))
+    per = toks.groupBy("component", "token").agg(F.count("*").alias("n")).groupBy("component").agg(
+        F.map_from_entries(F.collect_list(F.struct("token", "n"))).alias("tokens"))
+    labs = states_df.select("component", "n_single", "n_afs", "incomplete")
+    return (comp.groupBy("component").agg(F.count("*").alias("size")).join(per, on="component", how="left")
+            .join(labs, on="component", how="left").fillna(0, subset=["n_single", "n_afs", "incomplete"]))
+
+
+_eval_model = f"{EVAL_ROOT}/states_model"
+if INSPECT_RULE and LABEL_PATHS and _path_exists(_eval_model):
+    _kept, _cc, _sz = _rule_out[INSPECT_RULE]
+    eval_model = PipelineModel.load(_eval_model)
+    eval_vocab = spark.read.parquet(f"{_eval_model}_vocab").orderBy("i").toPandas()["token"].tolist()
+    _pl = piece_links_fn(_kept, _cc, _sz, spark=spark, write_path=f"{_rp}/eval{EVAL_SAMPLE_PCT}/links")
+    _pt = piece_tokens_fn(_cc, _sz, _pl, piece_states, spark=spark, write_path=f"{_rp}/eval{EVAL_SAMPLE_PCT}/tokens")
+
+    def _eval_features(df):
+        counts = F.array(*[F.coalesce(F.col("tokens")[t], F.lit(0)).cast("double") for t in eval_vocab])
+        state = 2 * (F.col("n_afs") >= 2).cast("int") + (F.col("incomplete") > 0).cast("int")
+        return (df.withColumn("tok_x", array_to_vector(counts))
+                .withColumn("log2_size", F.log2(F.col("size").cast("double"))).withColumn("state", state.cast("double")))
+
+    @stage_dataframe(write_format="parquet")
+    def piece_scores_fn(tokens_df, spark=None, write_path=None):
+        prob = vector_to_array("st_prob")
+        return eval_model.transform(_eval_features(tokens_df)).select(
+            "component", "size", "n_single", "state", *[prob[i].alias(f"p_{k}") for i, k in enumerate(EVAL_STATES)])
+
+    piece_scores = piece_scores_fn(_pt, spark=spark, write_path=f"{_rp}/eval{EVAL_SAMPLE_PCT}/scores")
+    _base = spark.read.parquet(f"{EVAL_ROOT}/states_scores").filter(F.col("half") == "eval")
+    _judged = F.col("n_single") >= 2
+
+    def _exp_by_size(df, group):
+        out = df.groupBy(_bucket("size", [2, 5, 10, 20, 50, 100]).alias("size")).agg(
+            F.count("*").alias("components"), *[F.avg(f"p_{k}").alias(f"{k}_pct") for k in EVAL_STATES],
+            F.sum(_judged.cast("long")).alias("judged"),
+            *[F.avg(F.when(_judged, (F.col("state") == i).cast("double"))).alias(f"act_{k}") for i, k in enumerate(EVAL_STATES)],
+        ).toPandas()
+        for k in EVAL_STATES:
+            out[f"{k}_pct"] *= 100
+            out[f"act_{k}"] *= 100
+        return out.assign(group=group)
+
+    piece_purity = pd.concat([_exp_by_size(piece_scores, f"{INSPECT_RULE} pieces"),
+                              _exp_by_size(_base, "IDGraph5 (eval baseline)")]).pipe(_by_bucket, ["group", "size"])
+    piece_purity = piece_purity[["group", "size", "components"] + [f"{k}_pct" for k in EVAL_STATES]
+                                + ["judged"] + [f"act_{k}" for k in EVAL_STATES]]
+    _show(piece_purity.round(1), f"{INSPECT_RULE}: expected state, % of sampled pieces (model, every piece) -- "
+                                 "act_* = actual, % of judged pieces (2+ labelled)")
+    _tot = piece_scores.agg(F.count("*").alias("n"), *[F.sum(f"p_{k}").alias(k) for k in EVAL_STATES]).toPandas().iloc[0]
+    _show(pd.DataFrame([{"state": k, "exp_M_full": _tot[k] * 100 / EVAL_SAMPLE_PCT / 1e6, "exp_pct": 100 * _tot[k] / _tot["n"]}
+                        for k in EVAL_STATES]).round(2),
+          f"{INSPECT_RULE}: all pieces of 2+ nodes, expected count per state (millions, scaled from the "
+          f"{EVAL_SAMPLE_PCT}% sample) and %")
+elif INSPECT_RULE and LABEL_PATHS:
+    print(f"section 5d skipped: no states model at {_eval_model} -- run IDGraph_Graph_Eval_Databricks.py on IDGraph5 first")
+
+# COMMAND ----------
+
 # MAGIC %md ## 6. The 32/10 giant: core still in the 16/6 giant vs the part that fell off
 # MAGIC Memberships at the OLD_MAX_FANOUT cap, for the 32/10 giant's nodes only. Keys of 2 .. MAX_FANOUT nodes are
 # MAGIC wholly core or wholly fell off; only the bigger keys the tighter cap removed can span both.
@@ -740,7 +853,8 @@ _csv = ([("giant_types", _types)] + ([("rule_costs", rule_costs)] if _COST else 
         + [(f"sizes_{_slug(_n)}", _d) for _n, _d in _size_dists.items()] + [(f"keys_by_{_n}", _t) for _n, _t in _type_tables.items()]
         + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)]
         + ([(f"profile_{_slug(INSPECT_RULE)}", _prof)] if INSPECT_RULE else [])
-        + ([(f"states_{_slug(INSPECT_RULE)}", piece_states_table)] if INSPECT_RULE and LABEL_PATHS else []))
+        + ([(f"states_{_slug(INSPECT_RULE)}", piece_states_table)] if INSPECT_RULE and LABEL_PATHS else [])
+        + ([(f"purity_{_slug(INSPECT_RULE)}", piece_purity)] if "piece_purity" in globals() else []))
 if OLD_RESULT_PATH:
     _csv += [("old_giant_types", _ot_out.reset_index()), ("old_giant_node_keys", _od)]
 for _name, _df in _csv:

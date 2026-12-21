@@ -1316,6 +1316,8 @@ Full states (exact / fragmented / mixed / both), e.g. 20-49: bridged 5.9 / 17.0 
 
 **Decision (2026-12-18): "targeted" (HEM < 4, liid node in < 2 keys, ST < 2, id5 key: TTD < 2) is the giant fix.** Cost: 31.6% of the giant's nodes left alone; 12.1% of keys outside the giant hit if applied to the whole graph. Open: apply it in the full build (outside the giant too), and what to do about 20+ node components in general.
 
+**Next (2026-12-18): score the "targeted" pieces with the purity (states) model before the full build.** 5c judges only pieces with 2+ labelled nodes (~2M of 45.8M); the states model gives every piece P(exact / fragmented / mixed / both) from its links and nodes. Steps: (1) run IDGraph_Graph_Eval_Databricks.py on IDGraph5 (defaults) -- fits the states model and scores the IDGraph5 sample (the baseline); (2) section 5d of the diagnostic scores a 15% sample of the pieces (same sample hash as the eval) with that model. Features as in the eval: links = pairs of nodes sharing a kept key, each pair once with all its sources; node tokens; log2 size. Output: expected states by size, pieces vs IDGraph5, with the actual states of the judged pieces next to them as a check.
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
