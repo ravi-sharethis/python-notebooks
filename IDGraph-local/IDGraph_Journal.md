@@ -1318,6 +1318,25 @@ Full states (exact / fragmented / mixed / both), e.g. 20-49: bridged 5.9 / 17.0 
 
 **Next (2026-12-18): score the "targeted" pieces with the purity (states) model before the full build.** 5c judges only pieces with 2+ labelled nodes (~2M of 45.8M); the states model gives every piece P(exact / fragmented / mixed / both) from its links and nodes. Steps: (1) run IDGraph_Graph_Eval_Databricks.py on IDGraph5 (defaults) -- fits the states model and scores the IDGraph5 sample (the baseline); (2) section 5d of the diagnostic scores a 15% sample of the pieces (same sample hash as the eval) with that model. Features as in the eval: links = pairs of nodes sharing a kept key, each pair once with all its sources; node tokens; log2 size. Output: expected states by size, pieces vs IDGraph5, with the actual states of the judged pieces next to them as a check.
 
+**Result: purity (states) model on the "targeted" pieces (runs 2026-12-21).**
+
+Graph eval on IDGraph5 (first run; fits the states model): check on judged eval-half components, predicted / actual: exact 10.5 / 10.6, fragmented 27.2 / 27.2, mixed 4.7 / 4.7, both 57.5 / 57.6; calibration bands line up (e.g. P(both) 0.50-0.55 -> 52.7% actual). Full graph, 310.1M components of 2+ nodes: exact 45.2M (14.6%), fragmented 139.0M (44.8%), mixed 10.4M (3.4%), both 115.5M (37.2%).
+
+Section 5d, expected state (model, every sampled piece), exact / fragmented / mixed / both, %:
+
+| Size | targeted pieces | IDGraph5 (eval baseline) |
+|---|---|---|
+| 2-4 | 16.1 / 47.3 / 3.3 / 33.3 | 16.1 / 48.4 / 3.2 / 32.3 |
+| 5-9 | 13.6 / 41.9 / 3.7 / 40.8 | 13.3 / 42.6 / 3.6 / 40.6 |
+| 10-19 | 11.2 / 36.2 / 3.9 / 48.8 | 10.9 / 36.5 / 3.8 / 48.8 |
+| 20-49 | 8.4 / 27.3 / 4.0 / 60.3 | 8.3 / 27.1 / 4.3 / 60.2 |
+| 50-99 | 4.3 / 13.6 / 3.6 / 78.5 | 3.8 / 11.7 / 4.4 / 80.1 |
+| 100+ | 1.5 / 4.2 / 2.5 / 91.9 | 0.9 / 2.7 / 3.3 / 93.1 |
+
+All 45.8M pieces: exact 6.0M (13.1%), fragmented 18.4M (40.2%), mixed 1.7M (3.6%), both 19.7M (43.0%); more "both" than IDGraph5 overall only because the pieces are bigger on average. The 220M nodes left alone are not scored. Labels (judged pieces) show one small gap the model does not: 20-49 nodes one person 23% vs 28% baseline.
+
+**Conclusion: the pieces are as good as IDGraph5 at every size. Go ahead with the full build using "targeted".**
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
