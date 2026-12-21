@@ -1337,6 +1337,8 @@ All 45.8M pieces: exact 6.0M (13.1%), fragmented 18.4M (40.2%), mixed 1.7M (3.6%
 
 **Conclusion: the pieces are as good as IDGraph5 at every size. Go ahead with the full build using "targeted".**
 
+**Full build: IDGraph5_targeted (2026-12-21).** New notebook `IDGraph_Build_Targeted_Databricks.py`, not the build notebook (its committed config is the old IDGraph3 32/10, not the 16/6 that made IDGraph5). It reads IDGraph5's per-source filtered_base and fanout (keys of 2-16 nodes, minus the denylist), applies the four "targeted" rules to every membership on the whole graph (key stats counted before any drop), and runs connected components on the kept keys as in the diagnostic (no edges table, no GraphFrames). Outputs under `s3://data-science-research/ravi/IDGraph5_targeted/`: build_output/via_keys (kept memberships), cc_output/result (delta: id, type, component, component_size; every node of node_types, singletons included), a before/after table by component size, and eval_pairs/sample15/pairs_<source> for the graph eval. Toy-checked against a plain union-find of the kept memberships (identical components, sizes and eval pairs). The graph eval notebook now picks NODES_PATH and LINK_PATHS from GRAPH_NAME (IDGraph5 or IDGraph5_targeted). Next: run the build, then the graph eval with GRAPH_NAME = IDGraph5_targeted and MODEL_PATH = IDGraph5's states_model, and compare with IDGraph5 (45.2M exact / 139.0M fragmented / 10.4M mixed / 115.5M both).
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |

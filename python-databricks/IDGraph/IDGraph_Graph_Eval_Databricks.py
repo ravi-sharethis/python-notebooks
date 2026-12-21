@@ -71,13 +71,17 @@ SAMPLE_PCT = int(dbutils.widgets.get("SAMPLE_PCT"))
 dbutils.widgets.text("MODEL_PATH", "")
 MODEL_PATH = dbutils.widgets.get("MODEL_PATH").strip()
 
-# Defaults = IDGraph5 (all links, i.e. V5). For another graph, point these at its outputs.
-NODES_PATH = "s3://data-science-research/ravi/IDGraph5/cc_output/result"
-LINK_PATHS = {
-    "id5": "s3://data-science-research/ravi/IDGraph5_ladder/sample15/pairs_id5",
-    "liid": "s3://data-science-research/ravi/IDGraph5_ladder/sample15/pairs_liid",
-    "tapad": "s3://data-science-research/ravi/IDGraph5_ladder/sample15/pairs_tapad",
+# Inputs per GRAPH_NAME: its connected-components result, and the links inside its sampled components. For another
+# graph, add it here.
+_R = "s3://data-science-research/ravi"
+GRAPHS = {
+    # All links, i.e. V5 (pairs from the ladder notebook).
+    "IDGraph5": (f"{_R}/IDGraph5/cc_output/result", f"{_R}/IDGraph5_ladder/sample{SAMPLE_PCT}"),
+    # IDGraph5 with the "targeted" rules (IDGraph_Build_Targeted_Databricks.py; its EVAL_SAMPLE_PCT = SAMPLE_PCT).
+    "IDGraph5_targeted": (f"{_R}/IDGraph5_targeted/cc_output/result", f"{_R}/IDGraph5_targeted/eval_pairs/sample{SAMPLE_PCT}"),
 }
+NODES_PATH, _links_root = GRAPHS[GRAPH_NAME]
+LINK_PATHS = {s: f"{_links_root}/pairs_{s}" for s in ["id5", "liid", "tapad"]}
 LABEL_PATHS = [
     "s3://data-science-research/ravi/IDGraph5/component_quality/tune/matched_nodes",
     "s3://data-science-research/ravi/IDGraph5/component_quality/holdout/matched_nodes",
