@@ -79,6 +79,9 @@ GRAPHS = {
     "IDGraph5": (f"{_R}/IDGraph5/cc_output/result", f"{_R}/IDGraph5_ladder/sample{SAMPLE_PCT}"),
     # IDGraph5 with the "targeted" rules (IDGraph_Build_Targeted_Databricks.py; its EVAL_SAMPLE_PCT = SAMPLE_PCT).
     "IDGraph5_targeted": (f"{_R}/IDGraph5_targeted/cc_output/result", f"{_R}/IDGraph5_targeted/eval_pairs/sample{SAMPLE_PCT}"),
+    # The same rules on IDGraph5's giant only (that notebook with SCOPE = "giant").
+    "IDGraph5_targeted_giant": (f"{_R}/IDGraph5_targeted_giant/cc_output/result",
+                                f"{_R}/IDGraph5_targeted_giant/eval_pairs/sample{SAMPLE_PCT}"),
 }
 NODES_PATH, _links_root = GRAPHS[GRAPH_NAME]
 LINK_PATHS = {s: f"{_links_root}/pairs_{s}" for s in ["id5", "liid", "tapad"]}

@@ -1,10 +1,15 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # ID Graph -- IDGraph5_targeted: IDGraph5 rebuilt with the "targeted" rules
+# MAGIC # ID Graph -- IDGraph5_targeted(_giant): IDGraph5 rebuilt with the "targeted" rules
 # MAGIC
-# MAGIC IDGraph5 (16/6) with four rules applied to every (node, key) membership, on the whole graph. The rules were
-# MAGIC chosen on the giant (`IDGraph_Giant_Diagnostic_Databricks.py`, journal section 18): they break the 697M-node giant
-# MAGIC into pieces of at most 334 nodes that score like the rest of IDGraph5 at every size.
+# MAGIC IDGraph5 (16/6) with four rules applied to (node, key) memberships. The rules were chosen on the giant
+# MAGIC (`IDGraph_Giant_Diagnostic_Databricks.py`, journal section 18): they break the 697M-node giant into pieces of at
+# MAGIC most 334 nodes that score like the rest of IDGraph5 at every size.
+# MAGIC
+# MAGIC `SCOPE` picks where the rules apply:
+# MAGIC - **all** -> IDGraph5_targeted: every membership.
+# MAGIC - **giant** -> IDGraph5_targeted_giant: only memberships of nodes in IDGraph5's giant; the rest of IDGraph5 is
+# MAGIC   kept as built. A key's nodes are all in one IDGraph5 component, so a key is either wholly in the giant or not.
 # MAGIC
 # MAGIC A membership is kept when all four hold (key stats are counted before any rule drops anything):
 # MAGIC - **HEM < 4 per key**: the key has fewer than 4 HEMs
@@ -61,9 +66,14 @@ import pandas as pd
 
 SOURCE_ROOT = "s3://data-science-research/ravi/IDGraph5"
 SOURCE_BUILD_PATH = f"{SOURCE_ROOT}/build_output"
-SOURCE_RESULT_PATH = f"{SOURCE_ROOT}/cc_output/result"  # only for the before / after table
+SOURCE_RESULT_PATH = f"{SOURCE_ROOT}/cc_output/result"  # the giant (SCOPE = "giant") and the before / after table
 NODE_TYPES_PATH = "s3://data-science-research/ravi/IDGraph3/build_output/node_types"  # shared by IDGraph4 / 5
-GRAPH_ROOT = "s3://data-science-research/ravi/IDGraph5_targeted"
+# "all" = rules on every membership; "giant" = only on memberships of nodes in IDGraph5's giant.
+SCOPE = "giant"
+# Memberships and key / node stats don't depend on SCOPE: both scopes share IDGraph5_targeted's.
+SHARED_ROOT = "s3://data-science-research/ravi/IDGraph5_targeted"
+SHARED_BUILD_PATH = f"{SHARED_ROOT}/build_output"
+GRAPH_ROOT = {"all": SHARED_ROOT, "giant": "s3://data-science-research/ravi/IDGraph5_targeted_giant"}[SCOPE]
 BUILD_OUTPUT_PATH = f"{GRAPH_ROOT}/build_output"
 RESULT_PATH = f"{GRAPH_ROOT}/cc_output/result"
 
@@ -94,7 +104,7 @@ _inputs = [NODE_TYPES_PATH, SOURCE_RESULT_PATH] + [f"{SOURCE_BUILD_PATH}/{v}_{t}
                                                     for t in ("filtered_base", "fanout")]
 _missing = [p for p in _inputs if not _path_exists(p)]
 assert not _missing, f"missing inputs: {_missing}"
-print(f"{SOURCE_ROOT} + targeted rules -> {GRAPH_ROOT}")
+print(f"{SOURCE_ROOT} + targeted rules on {SCOPE} -> {GRAPH_ROOT}")
 
 # COMMAND ----------
 
@@ -170,18 +180,29 @@ def node_stats_fn(parts, spark=None, write_path=None):
     return _union(parts).groupBy("source", "node_id").agg(F.count("*").alias("node_keys"))
 
 
+@stage_dataframe(write_format="parquet")
+def giant_nodes_fn(result_df, spark=None, write_path=None):
+    return result_df.filter(F.col("component_size") >= GIANT_MIN_SIZE).select(F.col("id").alias("node_id"))
+
+
 @stage_dataframe(write_format="parquet", partitionby=["kept"])
-def rule_memberships_fn(parts, key_stats, node_stats, spark=None, write_path=None):
+def rule_memberships_fn(parts, key_stats, node_stats, giant_nodes=None, spark=None, write_path=None):
+    # giant_nodes given: the rules only judge memberships of those nodes; every other membership is kept.
     m = _union(parts).join(key_stats, on=["source", "key"]).join(node_stats, on=["source", "node_id"])
-    return m.select("source", "key", "node_id", RULE.alias("kept"))
+    if giant_nodes is None:
+        return m.select("source", "key", "node_id", RULE.alias("kept"))
+    m = m.join(giant_nodes.withColumn("in_giant", F.lit(True)), on="node_id", how="left")
+    return m.select("source", "key", "node_id", (RULE | F.col("in_giant").isNull()).alias("kept"))
 
 
-_parts = [memberships_one_fn(v, k, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/memberships_{v}")
+_parts = [memberships_one_fn(v, k, spark=spark, write_path=f"{SHARED_BUILD_PATH}/memberships_{v}")
           for v, k in VIA_KEY_COLS]
-key_stats = key_stats_fn(_parts, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/key_stats")
-node_stats = node_stats_fn(_parts, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/node_stats")
+key_stats = key_stats_fn(_parts, spark=spark, write_path=f"{SHARED_BUILD_PATH}/key_stats")
+node_stats = node_stats_fn(_parts, spark=spark, write_path=f"{SHARED_BUILD_PATH}/node_stats")
+giant_nodes = (giant_nodes_fn(spark.read.format("delta").load(SOURCE_RESULT_PATH), spark=spark,
+                              write_path=f"{SHARED_BUILD_PATH}/giant_nodes") if SCOPE == "giant" else None)
 # The kept= partition folders read back as the strings "true"/"false"; cast back to boolean.
-rule_memberships = rule_memberships_fn(_parts, key_stats, node_stats, spark=spark,
+rule_memberships = rule_memberships_fn(_parts, key_stats, node_stats, giant_nodes, spark=spark,
                                        write_path=f"{BUILD_OUTPUT_PATH}/rule_memberships"
                                        ).withColumn("kept", F.col("kept").cast("boolean"))
 
@@ -314,7 +335,7 @@ result = result_fn(components, component_sizes, spark=spark, write_path=RESULT_P
 
 # COMMAND ----------
 
-# MAGIC %md ## 4. Before / after: IDGraph5 vs IDGraph5_targeted, components by size
+# MAGIC %md ## 4. Before / after: IDGraph5 vs this graph, components by size
 
 # COMMAND ----------
 
@@ -325,7 +346,7 @@ def source_sizes_fn(result_df, spark=None, write_path=None):
 
 
 source_sizes = source_sizes_fn(spark.read.format("delta").load(SOURCE_RESULT_PATH), spark=spark,
-                               write_path=f"{GRAPH_ROOT}/compare/source_sizes")
+                               write_path=f"{SHARED_ROOT}/compare/source_sizes")
 _edges = [1, 2, 3, 4, 5, 10, 20, 50, 100, 1000, 10000, GIANT_MIN_SIZE]
 
 
@@ -336,11 +357,12 @@ def _size_table(sizes_df, graph):
                     nodes_pct=100 * t["nodes"] / t["nodes"].sum())
 
 
-size_compare = pd.concat([_size_table(source_sizes, "IDGraph5"), _size_table(component_sizes, "IDGraph5_targeted")])
+GRAPH_NAME = GRAPH_ROOT.rstrip("/").split("/")[-1]
+size_compare = pd.concat([_size_table(source_sizes, "IDGraph5"), _size_table(component_sizes, GRAPH_NAME)])
 size_compare = size_compare.pipe(_by_bucket, ["graph", "size"])[["graph", "size", "components_M", "nodes_M", "nodes_pct"]]
 _show(size_compare.round(3), "components by size (nodes_pct = % of all nodes)")
 _top = component_sizes.orderBy(F.desc("component_size")).limit(10).toPandas()
-_show(_top, "IDGraph5_targeted: 10 largest components")
+_show(_top, f"{GRAPH_NAME}: 10 largest components")
 
 # COMMAND ----------
 
@@ -381,6 +403,7 @@ for _v, _p in eval_pairs.items():
 # COMMAND ----------
 
 # MAGIC %md ## Next: graph eval
-# MAGIC Run `IDGraph_Graph_Eval_Databricks.py` with widgets GRAPH_NAME = IDGraph5_targeted, SAMPLE_PCT = EVAL_SAMPLE_PCT,
+# MAGIC Run `IDGraph_Graph_Eval_Databricks.py` with widgets GRAPH_NAME = this graph (IDGraph5_targeted or
+# MAGIC IDGraph5_targeted_giant), SAMPLE_PCT = EVAL_SAMPLE_PCT,
 # MAGIC MODEL_PATH = `s3://data-science-research/ravi/IDGraph_eval/IDGraph5/sample15/states_model` (its GRAPHS config
 # MAGIC already points at `RESULT_PATH` and the pairs above). Same model as IDGraph5's run: both graphs on one scale.
