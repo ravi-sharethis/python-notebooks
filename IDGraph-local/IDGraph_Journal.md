@@ -1380,7 +1380,41 @@ Actual states, judged components (labels, not the model), exact / fragmented / m
 
 **Reading.** Same quality mix as IDGraph5, now covering the 697M nodes that were the giant (45.8M ordinary-quality pieces), and slightly less mixing (mixed 4.7 -> 3.8, both 57.6 -> 56.0). The cost is fragmentation: fragmented 27.2 -> 29.7, because 476M more nodes are alone. Outside the giant the trade is about even: subtracting the giant pieces' 5d scores (approximate: different samples), the rules removed ~5M "both" components there, exact unchanged, for ~256M more nodes alone.
 
-**Option not yet built: rules on the giant only.** Build IDGraph5's components first, apply the rules only to the giant's memberships, keep the rest as built. The giant still breaks the same way; the ~256M extra lone nodes outside it are never made, so fragmentation stays near IDGraph5; the small drop in mixing outside the giant is given up.
+**Option: rules on the giant only.** Built and evaluated 2026-12-28; see the next subsection.
+
+### IDGraph5_targeted_giant: the rules on the giant only (2026-12-28)
+
+**What.** `IDGraph_Build_Targeted_Databricks.py` with `SCOPE = "giant"` (pushed 6e0c173) -> `s3://data-science-research/ravi/IDGraph5_targeted_giant/`. The four rules judge only memberships of nodes in IDGraph5's giant; every other membership is kept. A key's nodes are all in one IDGraph5 component, so a key is wholly in the giant or wholly outside it. Memberships and key / node stats are shared with IDGraph5_targeted. Toy-checked against a plain-Python reference for both scopes.
+
+**Why.** IDGraph5_targeted's rules also cut keys outside the giant, leaving ~256M more nodes alone there. The giant was the problem; this keeps the rest of IDGraph5 as built.
+
+**Build.** Connected components converged in 25 rounds.
+
+| source | memberships dropped | person IDs hit (giant only) | person IDs hit (everywhere) |
+|---|---|---|---|
+| id5 | 7.2% | 3.5% | 8.0% |
+| tapad | 7.0% | 4.5% | 13.2% |
+| liid | 36.4% | 55.0% | 78.0% |
+
+- Largest component 865 nodes; no 100K+ components.
+- Nodes alone 49.2% -> 53.7% (+220M, all from the giant; everywhere: 58.9%, +476M).
+- Components of 2+ nodes 310.1M -> 355.8M (+45.7M = the diagnostic's 45.8M giant pieces). Outside the giant, IDGraph5 is unchanged.
+
+**Graph eval** (IDGraph5's states model; check on judged components: predicted 10.2 / 26.8 / 4.6 / 58.4 vs actual 10.0 / 26.2 / 4.5 / 59.2). Expected states, multi-node components below 100K nodes:
+
+| graph | comps | exact | fragmented | mixed | both | nodes alone |
+|---|---|---|---|---|---|---|
+| IDGraph5 | 310.1M | 45.2M | 139.0M | 10.4M | 115.5M | 49.2% |
+| IDGraph5_targeted (everywhere) | 350.0M | 51.0M | 157.5M | 11.6M | 129.8M | 58.9% |
+| IDGraph5_targeted_giant | 355.8M | 51.2M | 157.4M | 12.1M | 135.1M | 53.7% |
+
+Actual states, judged components (exact / fragmented / mixed / both): IDGraph5 10.6 / 27.2 / 4.7 / 57.6; everywhere 10.5 / 29.7 / 3.8 / 56.0; giant only 10.0 / 26.2 / 4.5 / 59.2.
+
+**Reading.**
+- Giant only = IDGraph5 with the giant replaced by 45.8M pieces; its state mix stays IDGraph5's.
+- Rules everywhere vs giant only, by the model: same expected exact (51.0 vs 51.2M) and fragmented, ~5.8M fewer expected over-merged components (mixed 0.5M + both 5.3M), for 256M more lone nodes and 5.8M fewer components. So the cuts outside the giant mostly remove over-merged components; whether that is worth 256M lone nodes depends on the cost of a mixed component vs a lost link.
+
+**Decision (recommended).** Giant only as the giant fix: it solves the problem set out (the 697M-node giant) without touching the rest of the graph. Mixing outside the giant is a separate, whole-graph question.
 
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
