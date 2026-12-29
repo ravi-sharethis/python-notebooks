@@ -10,6 +10,8 @@
 # MAGIC - **all** -> IDGraph5_targeted: every membership.
 # MAGIC - **giant** -> IDGraph5_targeted_giant: only memberships of nodes in IDGraph5's giant; the rest of IDGraph5 is
 # MAGIC   kept as built. A key's nodes are all in one IDGraph5 component, so a key is either wholly in the giant or not.
+# MAGIC - **none** -> IDGraph5_eval: no rules and no connected components (IDGraph5's own result); only writes
+# MAGIC   IDGraph5's eval pairs, so all three graphs get theirs from this notebook.
 # MAGIC
 # MAGIC A membership is kept when all four hold (key stats are counted before any rule drops anything):
 # MAGIC - **HEM < 4 per key**: the key has fewer than 4 HEMs
@@ -28,8 +30,8 @@
 # MAGIC **Outputs** under `GRAPH_ROOT`:
 # MAGIC - `build_output/via_keys` (node_id, via_type, via_key): the kept memberships
 # MAGIC - `cc_output/result` (delta: id, type, component, component_size), like IDGraph5's
-# MAGIC - `eval_pairs/sample<pct>/pairs_<source>` (node_a, node_b): links inside the sampled components, for
-# MAGIC   `IDGraph_Graph_Eval_Databricks.py`
+# MAGIC - `eval_pairs_kb/sample<pct>/pairs_<source>` (node_a, node_b, key_size): links inside the sampled components,
+# MAGIC   with the size of the key that gave them (smallest if several), for `IDGraph_Graph_Eval_Databricks.py`
 
 # COMMAND ----------
 
@@ -68,14 +70,16 @@ SOURCE_ROOT = "s3://data-science-research/ravi/IDGraph5"
 SOURCE_BUILD_PATH = f"{SOURCE_ROOT}/build_output"
 SOURCE_RESULT_PATH = f"{SOURCE_ROOT}/cc_output/result"  # the giant (SCOPE = "giant") and the before / after table
 NODE_TYPES_PATH = "s3://data-science-research/ravi/IDGraph3/build_output/node_types"  # shared by IDGraph4 / 5
-# "all" = rules on every membership; "giant" = only on memberships of nodes in IDGraph5's giant.
+# "all" = rules on every membership; "giant" = only on memberships of nodes in IDGraph5's giant; "none" = no rules,
+# IDGraph5 as built (eval pairs only).
 SCOPE = "giant"
 # Memberships and key / node stats don't depend on SCOPE: both scopes share IDGraph5_targeted's.
 SHARED_ROOT = "s3://data-science-research/ravi/IDGraph5_targeted"
 SHARED_BUILD_PATH = f"{SHARED_ROOT}/build_output"
-GRAPH_ROOT = {"all": SHARED_ROOT, "giant": "s3://data-science-research/ravi/IDGraph5_targeted_giant"}[SCOPE]
+GRAPH_ROOT = {"all": SHARED_ROOT, "giant": "s3://data-science-research/ravi/IDGraph5_targeted_giant",
+              "none": "s3://data-science-research/ravi/IDGraph5_eval"}[SCOPE]
 BUILD_OUTPUT_PATH = f"{GRAPH_ROOT}/build_output"
-RESULT_PATH = f"{GRAPH_ROOT}/cc_output/result"
+RESULT_PATH = SOURCE_RESULT_PATH if SCOPE == "none" else f"{GRAPH_ROOT}/cc_output/result"
 
 # Must match the build of SOURCE_ROOT (IDGraph5 = 16/6).
 MAX_FANOUT = 16
@@ -202,9 +206,9 @@ node_stats = node_stats_fn(_parts, spark=spark, write_path=f"{SHARED_BUILD_PATH}
 giant_nodes = (giant_nodes_fn(spark.read.format("delta").load(SOURCE_RESULT_PATH), spark=spark,
                               write_path=f"{SHARED_BUILD_PATH}/giant_nodes") if SCOPE == "giant" else None)
 # The kept= partition folders read back as the strings "true"/"false"; cast back to boolean.
-rule_memberships = rule_memberships_fn(_parts, key_stats, node_stats, giant_nodes, spark=spark,
-                                       write_path=f"{BUILD_OUTPUT_PATH}/rule_memberships"
-                                       ).withColumn("kept", F.col("kept").cast("boolean"))
+rule_memberships = None if SCOPE == "none" else rule_memberships_fn(
+    _parts, key_stats, node_stats, giant_nodes, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/rule_memberships"
+).withColumn("kept", F.col("kept").cast("boolean"))
 
 
 @stage_dataframe(write_format="parquet")
@@ -213,18 +217,25 @@ def via_keys_fn(rule_df, spark=None, write_path=None):
                                                 F.col("key").alias("via_key"))
 
 
-via_keys = via_keys_fn(rule_memberships, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/via_keys")
+if SCOPE == "none":
+    via_keys = _union(_parts).select("node_id", F.col("source").alias("via_type"), F.col("key").alias("via_key"))
+else:
+    via_keys = via_keys_fn(rule_memberships, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/via_keys")
 
-_kc = rule_memberships.groupBy("source").agg(
-    F.count("*").alias("memberships"), F.sum((~F.col("kept")).cast("long")).alias("dropped"),
-    F.countDistinct("key").alias("keys")).toPandas()
-_kh = rule_memberships.groupBy("source", "key").agg(F.min("kept").alias("all_kept")).groupBy("source").agg(
-    F.sum((~F.col("all_kept")).cast("long")).alias("keys_hit")).toPandas()
-_kc = _kc.merge(_kh, on="source")
-_show(_kc.assign(dropped_pct=100 * _kc["dropped"] / _kc["memberships"], keys_hit_pct=100 * _kc["keys_hit"] / _kc["keys"],
-                 memberships_M=_kc["memberships"] / 1e6, keys_M=_kc["keys"] / 1e6)
-      [["source", "memberships_M", "dropped_pct", "keys_M", "keys_hit_pct"]].round(2),
-      "memberships the rules drop, and keys that lose at least one, by source")
+# COMMAND ----------
+
+if SCOPE != "none":
+    _kc = rule_memberships.groupBy("source").agg(
+        F.count("*").alias("memberships"), F.sum((~F.col("kept")).cast("long")).alias("dropped"),
+        F.countDistinct("key").alias("keys")).toPandas()
+    _kh = rule_memberships.groupBy("source", "key").agg(F.min("kept").alias("all_kept")).groupBy("source").agg(
+        F.sum((~F.col("all_kept")).cast("long")).alias("keys_hit")).toPandas()
+    _kc = _kc.merge(_kh, on="source")
+    _show(_kc.assign(dropped_pct=100 * _kc["dropped"] / _kc["memberships"],
+                     keys_hit_pct=100 * _kc["keys_hit"] / _kc["keys"],
+                     memberships_M=_kc["memberships"] / 1e6, keys_M=_kc["keys"] / 1e6)
+          [["source", "memberships_M", "dropped_pct", "keys_M", "keys_hit_pct"]].round(2),
+          "memberships the rules drop, and keys that lose at least one, by source")
 
 # COMMAND ----------
 
@@ -290,9 +301,10 @@ def key_cc_fn(kept_df, links_df, spark=None, write_path=None):
     raise RuntimeError(f"connected components did not converge in {MAX_CC_ROUNDS} rounds; raise MAX_CC_ROUNDS and rerun")
 
 
-kept = kept_fn(via_keys, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/kept")
-key_links = key_links_fn(kept, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/key_links")
-key_cc = key_cc_fn(kept, key_links, spark=spark, write_path=f"{GRAPH_ROOT}/cc_output/key_cc")
+if SCOPE != "none":
+    kept = kept_fn(via_keys, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/kept")
+    key_links = key_links_fn(kept, spark=spark, write_path=f"{BUILD_OUTPUT_PATH}/key_links")
+    key_cc = key_cc_fn(kept, key_links, spark=spark, write_path=f"{GRAPH_ROOT}/cc_output/key_cc")
 
 # COMMAND ----------
 
@@ -327,11 +339,17 @@ def result_fn(components_df, sizes_df, spark=None, write_path=None):
     return components_df.join(sizes_df, on="component").select("id", "type", "component", "component_size")
 
 
-node_types = _read(NODE_TYPES_PATH)
-node_comp = node_comp_fn(kept, key_cc, spark=spark, write_path=f"{GRAPH_ROOT}/cc_output/node_comp")
-components = components_fn(node_types, node_comp, spark=spark, write_path=f"{GRAPH_ROOT}/cc_output/components")
-component_sizes = component_sizes_fn(components, spark=spark, write_path=f"{GRAPH_ROOT}/cc_output/component_sizes")
-result = result_fn(components, component_sizes, spark=spark, write_path=RESULT_PATH)
+if SCOPE == "none":
+    # IDGraph5 as built: its own components.
+    result = spark.read.format("delta").load(SOURCE_RESULT_PATH)
+    component_sizes = None
+else:
+    node_types = _read(NODE_TYPES_PATH)
+    node_comp = node_comp_fn(kept, key_cc, spark=spark, write_path=f"{GRAPH_ROOT}/cc_output/node_comp")
+    components = components_fn(node_types, node_comp, spark=spark, write_path=f"{GRAPH_ROOT}/cc_output/components")
+    component_sizes = component_sizes_fn(components, spark=spark,
+                                         write_path=f"{GRAPH_ROOT}/cc_output/component_sizes")
+    result = result_fn(components, component_sizes, spark=spark, write_path=RESULT_PATH)
 
 # COMMAND ----------
 
@@ -347,6 +365,8 @@ def source_sizes_fn(result_df, spark=None, write_path=None):
 
 source_sizes = source_sizes_fn(spark.read.format("delta").load(SOURCE_RESULT_PATH), spark=spark,
                                write_path=f"{SHARED_ROOT}/compare/source_sizes")
+if component_sizes is None:
+    component_sizes = source_sizes
 _edges = [1, 2, 3, 4, 5, 10, 20, 50, 100, 1000, 10000, GIANT_MIN_SIZE]
 
 
@@ -368,7 +388,8 @@ _show(_top, f"{GRAPH_NAME}: 10 largest components")
 
 # MAGIC %md ## 5. Links for the graph eval
 # MAGIC Per source: every pair of nodes sharing a kept key, inside the components the graph eval samples (2 ..
-# MAGIC GIANT_MIN_SIZE-1 nodes, same hash).
+# MAGIC GIANT_MIN_SIZE-1 nodes, same hash), with `key_size` = nodes in that key as the source gave it (before any rule;
+# MAGIC the smallest if the pair shares several keys of the source). The graph eval turns it into a key band.
 
 # COMMAND ----------
 
@@ -379,22 +400,31 @@ def _in_eval_sample(col):
 
 
 @stage_dataframe(write_format="parquet")
-def sample_members_fn(via_keys_df, result_df, spark=None, write_path=None):
+def key_sizes_fn(parts, spark=None, write_path=None):
+    return _union(parts).groupBy("source", "key").agg(F.count("*").alias("key_size"))
+
+
+@stage_dataframe(write_format="parquet")
+def sample_members_fn(via_keys_df, result_df, key_sizes_df, spark=None, write_path=None):
     comp = result_df.filter((F.col("component_size") >= 2) & (F.col("component_size") < GIANT_MIN_SIZE)
                             & _in_eval_sample("component")).select(F.col("id").alias("node_id"), "component")
-    return via_keys_df.join(comp, on="node_id").select("via_type", "via_key", "node_id")
+    ks = key_sizes_df.select(F.col("source").alias("via_type"), F.col("key").alias("via_key"), "key_size")
+    return via_keys_df.join(comp, on="node_id").join(ks, on=["via_type", "via_key"]).select(
+        "via_type", "via_key", "node_id", "key_size")
 
 
 @stage_dataframe(write_format="parquet")
 def eval_pairs_fn(members_df, via_label, spark=None, write_path=None):
     m = members_df.filter(F.col("via_type") == via_label)
-    a = m.select("via_key", F.col("node_id").alias("node_a"))
+    a = m.select("via_key", "key_size", F.col("node_id").alias("node_a"))
     b = m.select("via_key", F.col("node_id").alias("node_b"))
-    return a.join(b, on="via_key").filter(F.col("node_a") < F.col("node_b")).select("node_a", "node_b").distinct()
+    return (a.join(b, on="via_key").filter(F.col("node_a") < F.col("node_b"))
+            .groupBy("node_a", "node_b").agg(F.min("key_size").alias("key_size")))
 
 
-_eval_root = f"{GRAPH_ROOT}/eval_pairs/sample{EVAL_SAMPLE_PCT}"
-sample_members = sample_members_fn(via_keys, result, spark=spark, write_path=f"{_eval_root}/members")
+key_sizes = key_sizes_fn(_parts, spark=spark, write_path=f"{SHARED_BUILD_PATH}/key_sizes")
+_eval_root = f"{GRAPH_ROOT}/eval_pairs_kb/sample{EVAL_SAMPLE_PCT}"
+sample_members = sample_members_fn(via_keys, result, key_sizes, spark=spark, write_path=f"{_eval_root}/members")
 eval_pairs = {v: eval_pairs_fn(sample_members, v, spark=spark, write_path=f"{_eval_root}/pairs_{v}")
               for v, _ in VIA_KEY_COLS}
 for _v, _p in eval_pairs.items():
@@ -403,7 +433,7 @@ for _v, _p in eval_pairs.items():
 # COMMAND ----------
 
 # MAGIC %md ## Next: graph eval
-# MAGIC Run `IDGraph_Graph_Eval_Databricks.py` with widgets GRAPH_NAME = this graph (IDGraph5_targeted or
-# MAGIC IDGraph5_targeted_giant), SAMPLE_PCT = EVAL_SAMPLE_PCT,
-# MAGIC MODEL_PATH = `s3://data-science-research/ravi/IDGraph_eval/IDGraph5/sample15/states_model` (its GRAPHS config
-# MAGIC already points at `RESULT_PATH` and the pairs above). Same model as IDGraph5's run: both graphs on one scale.
+# MAGIC Run `IDGraph_Graph_Eval_Databricks.py` with widgets GRAPH_NAME = IDGraph5 (SCOPE none; fits the model, empty
+# MAGIC MODEL_PATH), IDGraph5_targeted (all) or IDGraph5_targeted_giant (giant), SAMPLE_PCT = EVAL_SAMPLE_PCT, and for the
+# MAGIC last two MODEL_PATH = `s3://data-science-research/ravi/IDGraph_eval/IDGraph5/sample15_kb/states_model` (its GRAPHS
+# MAGIC config already points at the result and the pairs above). One model: all graphs on one scale.

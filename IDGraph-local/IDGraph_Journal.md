@@ -1416,6 +1416,51 @@ Actual states, judged components (exact / fragmented / mixed / both): IDGraph5 1
 
 **Decision (recommended).** Giant only as the giant fix: it solves the problem set out (the 697M-node giant) without touching the rest of the graph. Mixing outside the giant is a separate, whole-graph question.
 
+### Next idea: rules from link-class rates, and what happens to dropped nodes (discussed 2026-12-28, not built)
+
+**Where the current rules came from.** None of the four rules came from the weighting (purity / states) models. They came from structure: giant vs rest shares of keys by HEM / ST / TTD counts and by keys per liid node, then a cost table. Affinity and the states model were used only afterwards, to check the pieces (5c, 5d) and the graphs.
+
+**Link-class rates as rules.** "Edge weights" = the ladder's same-person rate per link class (source + node type pair), learned on Affinity pairs: 2+ sources 74.6%, tapad HEM-HEM >= 60%, AAID-IDFA 35-36%. The build works on keys (memberships), so the rates must act on memberships:
+- Drop a membership when every link the node makes inside the key is in a class rated below a cut-off.
+- Protect corroborated links: never drop a membership whose link another source also gives.
+- Or score a key from its node-type mix. Not from all pairs in the key: that is nC2 expansion (links count as provided).
+
+Learning class rates from Affinity is "learning the graph", as the ladder did; Affinity never adds or keeps a specific link.
+
+**Worked example (made-up rates).** tapad key T1 = {HEM_a, HEM_b, IDFA_c, AAID_d}. Rates: HEM-HEM 0.62, HEM-IDFA 0.55, HEM-AAID 0.40, IDFA-AAID 0.35. Rule: drop a node if all its links in the key are below 0.45.
+- AAID_d: 0.40, 0.40, 0.35, so it is dropped from T1. HEM_a, HEM_b and IDFA_c each have a link of at least 0.55 and stay.
+- Rates are judged on the original key, before any drop (like the current rules), so order does not matter.
+- Dropping removes one membership, not the node. T1 still links a, b, c. Where d ends up depends on its other kept keys:
+
+| case | d's other keys | result | eval effect |
+|---|---|---|---|
+| 1 | liid key L7 = {d, c} | same component (T1 was one of two routes) | none |
+| 2 | id5 key I3 = {d, x, y}, x and y in another component | d moves to x and y's component; if T1 was d's only bridge, one component splits in two | can fix a merge |
+| 3 | none | d is alone | new fragmentation if d's Affinity person is in T1's component; else a mix removed |
+
+These cases can be counted before any build: for each dropped membership, does the node keep another key, and does it lead to the same component?
+
+**Blending with the structural rules.**
+1. Structural rules on the giant only (IDGraph5_targeted_giant). They target hubs and bridges, which class rates cannot see: a MAID in 9 liid keys can have well-rated links in each key and still glue 9 people together.
+2. Class-rate rules on the whole graph, as a separate layer for mixing outside the giant, scored with the same graph eval against IDGraph5_targeted_giant. The bar to beat is the rules-everywhere run: ~5.8M fewer expected over-merged components for 256M more lone nodes. If a class-rate rule does better, it replaces the structural rules outside the giant; the two sets do not overlap.
+
+First step: a cost table (diagnostic style) for a few cut-offs: memberships and components outside the giant hit, and counts of cases 1-3.
+
+**Caveats.**
+- Coverage: about three quarters of the giant-only graph's links involve TTD, ID5_UID or ST nodes, which Affinity rarely labels, so they have no reliable rate. Yet TTD and ST are what marked the giant's keys.
+- Scale cost: the ladder showed dropping weak classes costs scale fast (V2 kept 30% of components), and component contents add little beyond size (AUC ~0.6).
+- Expect many case 3s: tapad and liid AAID / IDFA nodes are often in one key only.
+- "Every link the node makes inside the key" judges pairs inside a key. The rule must use them only to decide one membership, never count them as evidence.
+
+**Reattach (designed, set aside; section 15).** Could rescue case-3 nodes. Affinity is used only to learn, never to place a node:
+1. Candidates come from the graph: a lone node can only rejoin a component it had a link to (d's candidate = the component T1's other nodes ended up in). No candidate, stays alone.
+2. A model decides, on features known without Affinity: source, node type, link classes to the candidate's nodes, key size, candidate component size.
+3. Affinity labels train and test that model; it then runs on every node, labelled or not.
+
+Not allowed: attaching a node because Affinity says its person is in that component (no Affinity match as a feature, no "attach every labelled node" shortcut). The figure "of 4.68M dropped singletons, 56% have their Affinity person in the component holding the rest of their group" is an evaluation measurement that motivates reattach, not part of it.
+
+Risk: a node dropped for weak link classes is judged by a model built on the same classes, so reattach may just undo the drop. Test it on the eval; do not assume it helps.
+
 **Why no generic TTD rule.** From the keys-by-TTD table. Giant hit = share of that source's giant keys the rule cuts; outside hit = the same for keys outside the giant; ratio = giant hit / outside hit.
 
 | Rule | id5 (giant / outside / ratio) | tapad | liid | all sources |
@@ -1427,3 +1472,30 @@ Actual states, judged components (exact / fragmented / mixed / both): IDGraph5 1
 Normal TTD per key differs by source: outside the giant 80% of id5 keys have 0 TTD, liid keys typically have 2. So one threshold either cuts most liid keys (TTD < 3 hits 42% of the giant's keys, more than TTD < 4, which already stranded 32% of the giant's nodes) or misses id5. The all-sources ratio looks fine only because liid keys are both TTD-heavy and mostly in the giant; within liid the ratio is 1.1-1.6. Only id5 has a strong signal (ratio ~5), so the rule stays id5-only.
 
 **How connected components runs here.** GraphFrames killed the driver on the giant (even with a 96 GB driver, even on keys only). The notebook now runs its own: connected components on the kept keys only (nodes in 2+ kept keys link them), by min-label propagation with pointer jumping, each round saved to S3 so a restart resumes. Same components as the node + key graph (checked on toy data).
+
+## 19. One quality model: the states model (decided 2026-12-28)
+
+**Decision.** The graph eval's states model (`IDGraph_Graph_Eval_Databricks.py`) is the only component-quality model. It predicts exact / fragmented / mixed / both, which covers the older targets: one person = exact + fragmented, over-merged = mixed + both, incomplete = fragmented + both.
+
+**Retired** (kept in the repo as history, not rerun):
+- `IDGraph_Component_Quality_Models_Databricks.py` (notebook B: lookup, naive Bayes, logistic regression; holdout AUC 0.56-0.67).
+- The purity model in `IDGraph_Ladder_Purity_Databricks.py` (naive Bayes P(homogeneous); AUC 0.64, calibration ~0.15 off on holdout).
+
+- The link-class ladder (`IDGraph_Ladder_Databricks.py`, V1-V5): replaced by the rules. Its output `IDGraph5_ladder/sample15/pairs_*` stays on S3 as IDGraph5's eval links.
+
+**Still used.** `IDGraph_Edge_Labels` (link-class same-person rates: descriptive, and the input for possible link-class rules), `IDGraph_Component_Quality` (notebook A: its `matched_nodes` are the graph eval's labels).
+
+**Known issue, kept for now (decided 2026-12-28).** The eval's links are every pair of nodes within each key (k(k-1)/2 for a key of k nodes), not the star the build used: a 4-node key gives 6 link tokens, so big keys weigh more. This goes against "links as provided" but all three graphs were scored the same way. Options for later: one token per key (its node-type mix), pair shares instead of counts, a key-size band on link tokens (liid is good to 16 nodes, noise above).
+
+**Coverage (eval half).** Judged components (2+ labelled nodes): IDGraph5 616,794 of 23.26M (2.65%), targeted 468,583 of 26.25M (1.79%), targeted_giant 766,770 of 26.69M (2.87%). Lone nodes and the giant are not scored; a lone node still makes its person's other component fragmented.
+
+**Added: AUC in the graph eval.** On eval-half judged components, each state against the rest plus "2+ persons" and "spread", overall and within size bands 2 / 3-4 / 5-9 / 10-19 / 20+ (size alone predicts much, so the within-size AUC shows what links and nodes add). Output `states_auc`; numbers come with the next run.
+
+**Gap.** The states model scores components of 2+ nodes only. A model for lone nodes (is this node's person elsewhere?), needed for reattach, would be separate; notebook B's singleton model (AUC 0.685) is the reference.
+
+**Key band, token weights, ladder pairs replaced (code 2026-12-28, toy-checked, not yet run).**
+- Is log2 size redundant? Partly: node tokens are one per node, so their counts add up to the size (and pair counts grow with it). Kept anyway: node counts only give a straight-line size effect, and log2 size lets big components level off instead of piling up evidence.
+- `IDGraph_Build_Targeted`: new `SCOPE = "none"` (IDGraph5 as built, no rules, no connected components) writes IDGraph5's eval pairs to `IDGraph5_eval/eval_pairs_kb/`, so the ladder notebook is no longer needed. Every scope now writes `eval_pairs_kb/sample15/pairs_<source>` with `key_size` = nodes in the key as the source gave it (smallest if a pair shares several keys of one source); new staged `IDGraph5_targeted/build_output/key_sizes`.
+- `IDGraph_Graph_Eval`: widget `KEY_BAND` (default 1). Link tokens carry the band of the pair's smallest key: k2, k3-4, k5-8, k9+ (e.g. `link tapad HEM-HEM k3-4`). Output under `IDGraph_eval/<graph>/sample15_kb/`; `KEY_BAND = 0` reads the first runs' pairs as before.
+- New section 4b `token_weights`: per token, the weight for each state; importance = (largest - smallest weight across states) x the token's standard deviation on fit-half judged components; for link tokens, the implied rate = the model's P(one person) for a 2-node component made of just that link, next to the observed rate = same person / labelled pairs of that class (same / (same + different)).
+- Run order: Build_Targeted SCOPE none, then all, then giant (all and giant only compute the new pairs; their builds are reused). Then Graph_Eval: IDGraph5 with empty MODEL_PATH (fits), then the two targeted graphs with MODEL_PATH = `IDGraph_eval/IDGraph5/sample15_kb/states_model`.
