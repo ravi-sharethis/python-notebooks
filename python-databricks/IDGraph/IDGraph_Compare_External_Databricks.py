@@ -3,8 +3,8 @@
 # MAGIC # ID Graph -- compare a graph built elsewhere with ours, by Affinity labels
 # MAGIC
 # MAGIC For a graph that is only a node -> component table (no links, no keys). Read-only: nothing else in the
-# MAGIC pipeline changes, and no model is used (the states model needs links). Affinity is for labels and evaluation
-# MAGIC only.
+# MAGIC pipeline changes. Affinity is for labels and evaluation only. Their sha1 / sha256 nodes are left out (we have
+# MAGIC no such nodes).
 # MAGIC
 # MAGIC **Inputs**
 # MAGIC - `EXT_PATH`: their components, parquet: `id`, `component`, `id_type` (md5, ios, android, id5, estid, ttd, sha1,
@@ -25,6 +25,8 @@
 # MAGIC    component). Every pair within a component / person (n choose 2): evaluation pairs, not links
 # MAGIC 4. Agreement, no labels: for nodes in both graphs, how many of our components each of theirs spans, the reverse,
 # MAGIC    and pairs together in theirs / ours / both
+# MAGIC 5. The states model (IDGraph5's, as in IDGraph_Graph_Eval) on a sample of their components, with our links
+# MAGIC    inside them: expected states on the same scale as ours, split into fully / partly mapped components
 # MAGIC
 # MAGIC Writes under `IDGraph_eval/compare/`.
 
@@ -61,6 +63,8 @@ from staging_df import _path_exists, stage_dataframe
 
 import matplotlib.pyplot as plt
 import pandas as pd
+from pyspark.ml import PipelineModel
+from pyspark.ml.functions import array_to_vector, vector_to_array
 
 dbutils.widgets.text("EXT_PATH", "s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids/all-components/merged/20261009/")
 EXT_PATH = dbutils.widgets.get("EXT_PATH").strip()
@@ -70,6 +74,12 @@ EXT_NAME = dbutils.widgets.get("EXT_NAME").strip()
 # Our graph to compare with: IDGraph5, IDGraph5_targeted or IDGraph5_targeted_giant.
 dbutils.widgets.text("OURS", "IDGraph5_targeted_giant")
 OURS = dbutils.widgets.get("OURS").strip()
+# Share of their components scored by the states model (hash of the component id).
+dbutils.widgets.text("SAMPLE_PCT", "15")
+SAMPLE_PCT = int(dbutils.widgets.get("SAMPLE_PCT"))
+# IDGraph5's key-band states model, which scored our three graphs.
+dbutils.widgets.text("MODEL_PATH", "s3://data-science-research/ravi/IDGraph_eval/IDGraph5/sample15_kb/states_model")
+MODEL_PATH = dbutils.widgets.get("MODEL_PATH").strip()
 
 _R = "s3://data-science-research/ravi"
 OURS_PATH = f"{_R}/{OURS}/cc_output/result"
@@ -88,12 +98,23 @@ AFS_LABELS_PATH = f"{_R}/IDGraph_eval/afs_labels_{AFFINITY_RDATE}"
 # Their id_type -> our node type. md5 / ios / android / id5 are in the same format as ours (checked: their md5, ios,
 # android match the crosswalk as they are). estid = our ST; the coverage table shows whether the format matches.
 # Their ttd is base64 of a 32-byte hash, ours a raw UUID, so it can't match until we know their hash; it keeps its
-# own prefix, like sha1 / sha256 which we don't have. Any other type gets "EXT_<TYPE>".
+# own prefix. Any other type gets "EXT_<TYPE>".
 EXT_TYPE_MAP = {"md5": "HEM_MD5", "ios": "HARDWARE_IDFA", "android": "HARDWARE_ANDROID_AD_ID", "id5": "ID5_UID",
-                "estid": "ST", "ttd": "EXT_TTD", "sha1": "EXT_SHA1", "sha256": "EXT_SHA256"}
+                "estid": "ST", "ttd": "EXT_TTD"}
+# Left out entirely (not in their component sizes either): we have no such nodes.
+EXT_DROP_TYPES = ["sha1", "sha256"]
 
 EXT_NODES_PATH = f"{_R}/IDGraph_eval/compare/{EXT_NAME}/ext_nodes"
 OUT_PATH = f"{_R}/IDGraph_eval/compare/{EXT_NAME}_vs_{OURS}"
+EXT_MODEL_PATH = f"{_R}/IDGraph_eval/compare/{EXT_NAME}/sample{SAMPLE_PCT}_kb"
+# IDGraph5's key memberships (keys of 2 .. 16 nodes, as IDGraph5 linked them) and key sizes, saved by
+# IDGraph_Build_Targeted.
+MEMBERSHIPS_ROOT = f"{_R}/IDGraph5_targeted/build_output"
+SOURCES = ["id5", "liid", "tapad"]
+# Our graph's own scores from IDGraph_Graph_Eval with the same model, shown next to theirs when present.
+OURS_SCORES_PATH = f"{_R}/IDGraph_eval/{OURS}/sample{SAMPLE_PCT}_kb/states_scores"
+TYPE_SHORT = {"HEM_MD5": "HEM", "HARDWARE_IDFA": "IDFA", "HARDWARE_ANDROID_AD_ID": "AAID"}
+KEY_BANDS = [2, 3, 5, 9]
 
 GIANT_MIN_SIZE = 100_001
 SIZE_BANDS = [("2", 2, 3), ("3-4", 3, 5), ("5-9", 5, 10), ("10-19", 10, 20), ("20+", 20, GIANT_MIN_SIZE)]
@@ -101,7 +122,9 @@ STATES = ["exact", "fragmented", "mixed", "both"]
 STATE_COLORS = ["#590094", "#B48FD9", "#F2A65A", "#C2410C"]
 SIDES = {"ext": EXT_NAME, "ours": OURS}
 
-_missing = [p for p in [EXT_PATH, OURS_PATH, AFFINITY_CROSSWALK_PATH] if not _path_exists(p)]
+_inputs = [EXT_PATH, OURS_PATH, AFFINITY_CROSSWALK_PATH, MODEL_PATH, f"{MEMBERSHIPS_ROOT}/key_sizes"] + [
+    f"{MEMBERSHIPS_ROOT}/memberships_{s}" for s in SOURCES]
+_missing = [p for p in _inputs if not _path_exists(p)]
 assert not _missing, f"missing inputs: {_missing}"
 print(f"compare {EXT_NAME} ({EXT_PATH}) with {OURS} -> {OUT_PATH}")
 
@@ -111,6 +134,7 @@ print(f"compare {EXT_NAME} ({EXT_PATH}) with {OURS} -> {OUT_PATH}")
 
 # COMMAND ----------
 
+_type_short_map = F.create_map(*[F.lit(x) for kv in TYPE_SHORT.items() for x in kv])
 _ext_type_map = F.create_map(*[F.lit(x) for kv in EXT_TYPE_MAP.items() for x in kv])
 
 
@@ -131,6 +155,27 @@ def _in_range(col):
     return (F.col(col) >= 2) & (F.col(col) < GIANT_MIN_SIZE)
 
 
+def _short_type(col):
+    t = _type(col)
+    return F.coalesce(_type_short_map[t], t)
+
+
+def _key_band(col):
+    expr = None
+    for lo, hi in zip(KEY_BANDS, KEY_BANDS[1:] + [None]):
+        label = f"k{lo}+" if hi is None else (f"k{lo}" if hi == lo + 1 else f"k{lo}-{hi - 1}")
+        cond = F.col(col) >= lo if hi is None else F.col(col) < hi
+        expr = F.when(cond, F.lit(label)) if expr is None else expr.when(cond, F.lit(label))
+    return expr
+
+
+def _in_sample(col):
+    # Whole components are kept.
+    if SAMPLE_PCT >= 100:
+        return F.lit(True)
+    return F.pmod(F.xxhash64(F.lit("sample"), F.col(col)), F.lit(100)) < F.lit(SAMPLE_PCT)
+
+
 def _pairs(n):
     # n choose 2
     return F.expr(f"cast({n} as long) * (cast({n} as long) - 1) div 2")
@@ -147,12 +192,15 @@ def _pairs(n):
 @stage_dataframe(write_format="parquet")
 def ext_nodes_fn(raw_df, spark=None, write_path=None):
     t = F.coalesce(_ext_type_map[F.col("id_type")], F.concat(F.lit("EXT_"), F.upper("id_type")))
-    n = raw_df.select(F.concat(t, F.lit(":"), F.col("id")).alias("node_id"),
-                      F.col("component").cast("string").alias("component"))
+    # listed_size counts every node they list (sha1 / sha256 too): it says whether their table has lone nodes.
+    listed = raw_df.groupBy(F.col("component").cast("string").alias("component")).agg(
+        F.count("*").alias("listed_size"))
+    n = raw_df.filter(~F.col("id_type").isin(EXT_DROP_TYPES)).select(
+        F.concat(t, F.lit(":"), F.col("id")).alias("node_id"), F.col("component").cast("string").alias("component"))
     # A node listed in 2+ components keeps the smallest id; counted below.
     n = n.groupBy("node_id").agg(F.min("component").alias("component"), F.countDistinct("component").alias("n_comp"))
     sizes = n.groupBy("component").agg(F.count("*").alias("component_size"))
-    return n.join(sizes, on="component")
+    return n.join(sizes, on="component").join(listed, on="component")
 
 
 @stage_dataframe(write_format="parquet")
@@ -206,10 +254,12 @@ ours_type_counts = type_counts_fn(ours_nodes, spark=spark, write_path=f"{_R}/IDG
 # COMMAND ----------
 
 _ext_stats = ext_nodes.agg(F.count("*").alias("n"), F.sum((F.col("n_comp") > 1).cast("long")).alias("multi"),
-                           F.min("component_size").alias("min_size"), F.max("component_size").alias("max_size")).first()
-EXT_HAS_LONE = _ext_stats["min_size"] == 1
+                           F.min("component_size").alias("min_size"), F.max("component_size").alias("max_size"),
+                           F.min("listed_size").alias("min_listed")).first()
+EXT_HAS_LONE = _ext_stats["min_listed"] == 1
 print(f"{EXT_NAME}: {_ext_stats['n']:,} nodes, {_ext_stats['multi']:,} listed in 2+ components (kept in one); "
-      f"component sizes {_ext_stats['min_size']:,} .. {_ext_stats['max_size']:,}; lone nodes listed: {EXT_HAS_LONE}")
+      f"component sizes {_ext_stats['min_size']:,} .. {_ext_stats['max_size']:,} without {EXT_DROP_TYPES}; "
+      f"lone nodes listed: {EXT_HAS_LONE}")
 
 _lab_by_type = common_all.groupBy(_type("node_id").alias("type")).agg(
     F.sum(F.col("c_ext").isNotNull().cast("long")).alias("labelled_ext"),
@@ -370,11 +420,192 @@ print()
 
 # COMMAND ----------
 
+# MAGIC %md ## 6. The states model on their graph
+# MAGIC IDGraph5's states model (the one that scored our three graphs), so their expected states sit on the same scale
+# MAGIC as ours. Their graph has no links, so each sampled component gets OUR links among its nodes: two of its nodes in
+# MAGIC one of IDGraph5's keys (2 .. 16 nodes) are a pair, with its sources and key band, every pair within a key, as in
+# MAGIC IDGraph_Graph_Eval. Node tokens and log2 size as there; size counts all their nodes. A node we don't have gets
+# MAGIC no link and a token the model doesn't know, so it only adds to size.
+# MAGIC - **fully mapped**: every node of the component is in our graph; **partly mapped**: some aren't (any with
+# MAGIC   their ttd, until we know their hash)
+# MAGIC - labels: all of their labelled nodes, spread over their whole graph, as IDGraph_Graph_Eval does for ours
+# MAGIC - the check (predicted vs actual on judged components) in each group says whether the expected counts hold there
+# MAGIC - full-graph estimate = sample x 100 / SAMPLE_PCT (no fit / eval halves: the model was fitted on IDGraph5)
+
+# COMMAND ----------
+
+
+@stage_dataframe(write_format="parquet")
+def ext_sample_fn(ext_df, matched_df, spark=None, write_path=None):
+    s = ext_df.filter(_in_range("component_size") & _in_sample("component"))
+    return s.join(matched_df.select("node_id").withColumn("in_ours", F.lit(1)), on="node_id", how="left").select(
+        "node_id", "component", F.col("component_size").alias("size"), F.coalesce("in_ours", F.lit(0)).alias("in_ours"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_links_fn(parts, sample_df, key_sizes_df, spark=None, write_path=None):
+    m = parts[0]
+    for p in parts[1:]:
+        m = m.unionByName(p)
+    m = (m.select("source", "key", "node_id").join(sample_df.select("node_id", "component"), on="node_id")
+         .join(key_sizes_df, on=["source", "key"]))
+    a = m.select("source", "key", "component", "key_size", F.col("node_id").alias("node_a"))
+    b = m.select("source", "key", "component", F.col("node_id").alias("node_b"))
+    pairs = (a.join(b, on=["source", "key", "component"]).filter(F.col("node_a") < F.col("node_b"))
+             .groupBy("component", "node_a", "node_b").agg(F.array_sort(F.collect_set("source")).alias("sources"),
+                                                           F.min("key_size").alias("key_size")))
+    type_pair = F.concat_ws("-", F.array_sort(F.array(_short_type("node_a"), _short_type("node_b"))))
+    return pairs.select("component", "node_a", "node_b", "sources",
+                        F.concat_ws(" ", F.lit("link"), F.concat_ws("+", "sources"), type_pair,
+                                    _key_band("key_size")).alias("cls"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_comp_labels_fn(sample_df, ext_df, labels_df, spark=None, write_path=None):
+    lab = ext_df.select("node_id", "component").join(labels_df, on="node_id")
+    spread = lab.groupBy("afs_id").agg(F.countDistinct("component").alias("n_spread"))
+    return (sample_df.select("node_id").join(lab, on="node_id").join(spread, on="afs_id")
+            .groupBy("component").agg(F.count("*").alias("n_single"), F.countDistinct("afs_id").alias("n_afs"),
+                                      F.max((F.col("n_spread") >= 2).cast("int")).alias("incomplete")))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_tokens_fn(sample_df, links_df, labels_df, spark=None, write_path=None):
+    ends = links_df.select(F.explode(F.array("node_a", "node_b")).alias("node_id"), "sources")
+    node_src = ends.select("node_id", F.explode("sources").alias("source")).groupBy("node_id").agg(
+        F.concat_ws("+", F.array_sort(F.collect_set("source"))).alias("src"))
+    node_tok = (
+        sample_df.join(node_src, on="node_id", how="left")
+        .select("component", F.concat(F.lit("node "), F.coalesce("src", F.lit("")), F.lit(":"),
+                                      _short_type("node_id")).alias("token"))
+    )
+    toks = node_tok.unionByName(links_df.select("component", F.col("cls").alias("token")))
+    per = toks.groupBy("component", "token").agg(F.count("*").alias("n")).groupBy("component").agg(
+        F.map_from_entries(F.collect_list(F.struct("token", "n"))).alias("tokens"))
+    comps = sample_df.groupBy("component").agg(F.first("size").alias("size"), F.sum("in_ours").alias("n_in_ours"))
+    return (
+        comps.join(per, on="component", how="left").join(labels_df, on="component", how="left")
+        .fillna(0, subset=["n_single", "n_afs", "incomplete"])
+        .withColumn("mapped", F.when(F.col("n_in_ours") == F.col("size"), "fully mapped").otherwise("partly mapped"))
+    )
+
+
+states_model = PipelineModel.load(MODEL_PATH)
+vocab = spark.read.parquet(f"{MODEL_PATH}_vocab").orderBy("i").toPandas()["token"].tolist()
+
+
+def _features(df):
+    # As IDGraph_Graph_Eval: token counts in the model's vocabulary order, then log2 size.
+    counts = F.array(*[F.coalesce(F.col("tokens")[t], F.lit(0)).cast("double") for t in vocab])
+    state = 2 * (F.col("n_afs") >= 2).cast("int") + (F.col("incomplete") > 0).cast("int")  # 0..3 = STATES
+    return (
+        df.withColumn("tok_x", array_to_vector(counts))
+        .withColumn("log2_size", F.log2(F.col("size").cast("double")))
+        .withColumn("state", state.cast("double"))
+    )
+
+
+@stage_dataframe(write_format="parquet")
+def ext_scores_fn(tokens_df, spark=None, write_path=None):
+    prob = vector_to_array("st_prob")
+    return states_model.transform(_features(tokens_df)).select(
+        "component", "mapped", "size", "n_in_ours", "n_single", "state",
+        *[prob[i].alias(f"p_{k}") for i, k in enumerate(STATES)])
+
+
+ext_sample = ext_sample_fn(ext_nodes, matched, spark=spark, write_path=f"{EXT_MODEL_PATH}/sample_nodes")
+ext_links = ext_links_fn([spark.read.parquet(f"{MEMBERSHIPS_ROOT}/memberships_{s}") for s in SOURCES], ext_sample,
+                         spark.read.parquet(f"{MEMBERSHIPS_ROOT}/key_sizes"), spark=spark,
+                         write_path=f"{EXT_MODEL_PATH}/links")
+ext_comp_labels = ext_comp_labels_fn(ext_sample, ext_nodes, afs_labels, spark=spark,
+                                     write_path=f"{EXT_MODEL_PATH}/comp_labels")
+ext_tokens = ext_tokens_fn(ext_sample, ext_links, ext_comp_labels, spark=spark, write_path=f"{EXT_MODEL_PATH}/tokens")
+ext_scores = ext_scores_fn(ext_tokens, spark=spark, write_path=f"{EXT_MODEL_PATH}/states_scores")
+print(f"states model ({MODEL_PATH}): {len(vocab)} tokens + log2 size")
+
+# COMMAND ----------
+
+
+def _model_summary(df, graph, group_col, scale):
+    _j = F.col("n_single") >= 2
+    g = df.withColumn("group", F.col(group_col)).unionByName(df.withColumn("group", F.lit("all"))).groupBy("group").agg(
+        F.count("*").alias("n_comps"), F.avg(F.col("n_in_ours") / F.col("size")).alias("in_ours"),
+        *[F.sum(f"p_{k}").alias(f"exp_{k}") for k in STATES],
+        F.sum(_j.cast("long")).alias("n_judged"),
+        *[F.sum(F.when(_j, F.col(f"p_{k}")).otherwise(0.0)).alias(f"jexp_{k}") for k in STATES],
+        *[F.sum((_j & (F.col("state") == i)).cast("long")).alias(f"jact_{k}") for i, k in enumerate(STATES)],
+    ).toPandas()
+    states, check = [], []
+    for _, r in g.iterrows():
+        base = {"graph": graph, "group": r["group"]}
+        states += [{**base, "state": k, "exp_M": r[f"exp_{k}"] * scale / 1e6,
+                    "exp_pct": 100 * r[f"exp_{k}"] / r["n_comps"]} for k in STATES]
+        states.append({**base, "state": "components", "exp_M": r["n_comps"] * scale / 1e6, "exp_pct": 100.0})
+        check += [{**base, "state": k, "judged": int(r["n_judged"]),
+                   "predicted_pct": 100 * r[f"jexp_{k}"] / r["n_judged"] if r["n_judged"] else float("nan"),
+                   "actual_pct": 100 * r[f"jact_{k}"] / r["n_judged"] if r["n_judged"] else float("nan"),
+                   "nodes_in_ours_pct": 100 * r["in_ours"]} for k in STATES]
+    return states, check
+
+
+_states, _check = _model_summary(ext_scores, EXT_NAME, "mapped", 100 / SAMPLE_PCT)
+if _path_exists(OURS_SCORES_PATH):
+    # As IDGraph_Graph_Eval reports ours: eval half, scaled to the full graph.
+    _ours = spark.read.parquet(OURS_SCORES_PATH).withColumn("n_in_ours", F.col("size"))
+    _halves = _ours.groupBy("half").count().toPandas().set_index("half")["count"]
+    _s, _c = _model_summary(_ours.filter(F.col("half") == "eval").withColumn("g", F.lit(OURS)), OURS, "g",
+                            _halves.sum() / _halves["eval"] * 100 / SAMPLE_PCT)
+    _states += [r for r in _s if r["group"] == "all"]
+    _check += [r for r in _c if r["group"] == "all"]
+else:
+    print(f"no IDGraph_Graph_Eval scores for {OURS} at {OURS_SCORES_PATH}: theirs only")
+model_states = pd.DataFrame(_states)
+model_check = pd.DataFrame(_check)
+_cols = [(EXT_NAME, g) for g in ["all", "fully mapped", "partly mapped"]] + [(OURS, "all")]
+_cols = [c for c in _cols if c in set(zip(model_states["graph"], model_states["group"]))]
+print("=== states model: expected components per state, FULL-GRAPH millions (multi-node components) ===")
+print(model_states.pivot_table(index="state", columns=["graph", "group"], values="exp_M", sort=False)[_cols]
+      .round(2).to_string())
+print()
+print("=== states model: expected % of components per state ===")
+print(model_states.pivot_table(index="state", columns=["graph", "group"], values="exp_pct", sort=False)[_cols]
+      .round(1).to_string())
+print()
+print("=== check on judged components (2+ labelled): predicted vs actual % ===")
+print(model_check.round(1).to_string(index=False))
+print()
+
+# COMMAND ----------
+
+_fig, _ax = plt.subplots(figsize=(9, 2.8))
+_ms = model_states[model_states["state"] != "components"]
+for _y, (_g, _grp) in enumerate(_cols):
+    _left = 0.0
+    for _k, _c in zip(STATES, STATE_COLORS):
+        _v = _ms[(_ms["graph"] == _g) & (_ms["group"] == _grp) & (_ms["state"] == _k)]["exp_pct"].iloc[0]
+        _ax.barh([f"{_g}: {_grp}"], [_v], left=_left, color=_c, label=_k if _y == 0 else None, edgecolor="white",
+                 linewidth=2)
+        if _v > 4:
+            _ax.text(_left + _v / 2, _y, f"{_v:.0f}%", ha="center", va="center", color="white", fontsize=9)
+        _left += _v
+_ax.set_xlabel("expected % of multi-node components (states model)")
+_ax.set_xlim(0, 100)
+_ax.invert_yaxis()
+_ax.set_title(f"{EXT_NAME} vs {OURS}: expected states, same model", pad=30)
+_ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(0.5, 1.3), frameon=False)
+for _sp in ("top", "right"):
+    _ax.spines[_sp].set_visible(False)
+plt.tight_layout()
+plt.show()
+
+# COMMAND ----------
+
 # MAGIC %md ## Full tables as CSV
 
 # COMMAND ----------
 
 for _name, _df in [("coverage", coverage), ("states_cmp", states_cmp), ("pairs_cmp", pairs_cmp),
-                   ("span_cmp", span_cmp), ("pairs_agree", pairs_agree)]:
+                   ("span_cmp", span_cmp), ("pairs_agree", pairs_agree), ("model_states", model_states),
+                   ("model_check", model_check)]:
     print(f"--- {_name} ---")
     print(_df.assign(ext=EXT_NAME, ours=OURS).to_csv(index=False))

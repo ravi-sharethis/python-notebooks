@@ -1530,3 +1530,9 @@ A worker's graph (`s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids
   - with no labels, how many of the other graph's components each component's shared nodes fall in, and together-pairs shared.
 - **Sampling:** read the whole directory. One file or a row limit cuts components and fakes fragmentation.
 - **Comparisons:** compare with IDGraph5_targeted_giant (recommended) and IDGraph5_targeted. Both break the giant, so there is no point comparing with IDGraph5.
+- **sha1 / sha256 left out** (2026-12-29): we have no such nodes. They're dropped from their component sizes and used only to tell whether their table lists lone nodes.
+- **States model on their graph** (2026-12-29, toy-checked): IDGraph5's model is fitted on our data and only applied to theirs; their components fill X.
+  - **Our links:** link counts come from our keys. Two of their nodes in the same IDGraph5 key (2..16 nodes) form a pair, with source and key band, every pair within a key as in Graph_Eval. This needs our memberships joined to a 15% sample of their components.
+  - **Unknown features:** tokens the model doesn't know (their ttd, nodes we don't have) are dropped, i.e. weight 0. They still count toward size.
+  - **Split:** fully mapped (every node in our graph) vs partly mapped. Each group gets expected states and predicted vs actual on judged components, so the check shows where the scores can be trusted.
+  - **Side by side:** ours is shown from Graph_Eval's saved scores.
