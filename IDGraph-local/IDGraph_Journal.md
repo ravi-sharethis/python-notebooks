@@ -1536,3 +1536,4 @@ A worker's graph (`s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids
   - **Unknown features:** tokens the model doesn't know (their ttd, nodes we don't have) are dropped, i.e. weight 0. They still count toward size.
   - **Split:** fully mapped (every node in our graph) vs partly mapped. Each group gets expected states and predicted vs actual on judged components, so the check shows where the scores can be trusted.
   - **Side by side:** ours is shown from Graph_Eval's saved scores.
+  - **Also reported** for each group and ours: the distribution of predicted P per state (quantiles, 0.1 bands, chart); AUC on judged components (six targets, overall and by size band, as Graph_Eval); calibration curves (0.05 bands, chart; bands with 30+ judged components).

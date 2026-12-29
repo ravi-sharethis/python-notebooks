@@ -26,7 +26,8 @@
 # MAGIC 4. Agreement, no labels: for nodes in both graphs, how many of our components each of theirs spans, the reverse,
 # MAGIC    and pairs together in theirs / ours / both
 # MAGIC 5. The states model (IDGraph5's, as in IDGraph_Graph_Eval) on a sample of their components, with our links
-# MAGIC    inside them: expected states on the same scale as ours, split into fully / partly mapped components
+# MAGIC    inside them: expected states on the same scale as ours, split into fully / partly mapped components;
+# MAGIC    predicted vs actual, the distribution of predicted probabilities, AUC and calibration, next to ours
 # MAGIC
 # MAGIC Writes under `IDGraph_eval/compare/`.
 
@@ -64,6 +65,7 @@ from staging_df import _path_exists, stage_dataframe
 import matplotlib.pyplot as plt
 import pandas as pd
 from pyspark.ml import PipelineModel
+from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from pyspark.ml.functions import array_to_vector, vector_to_array
 
 dbutils.widgets.text("EXT_PATH", "s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids/all-components/merged/20261009/")
@@ -600,12 +602,162 @@ plt.show()
 
 # COMMAND ----------
 
+# MAGIC %md ### Distribution of the predicted probabilities
+# MAGIC Every scored multi-node component (theirs: the sample; ours: IDGraph_Graph_Eval's eval half): share of
+# MAGIC components in each 0.1-wide band of P(state), and quantiles, per state.
+
+# COMMAND ----------
+
+_dists = [(EXT_NAME, "all", ext_scores)] + [(EXT_NAME, _g, ext_scores.filter(F.col("mapped") == _g))
+                                            for _g in ["fully mapped", "partly mapped"]]
+if _path_exists(OURS_SCORES_PATH):
+    _dists.append((OURS, "all", spark.read.parquet(OURS_SCORES_PATH).filter(F.col("half") == "eval")))
+_bins, _quants = [], []
+for _g, _grp, _df in _dists:
+    _long = _df.select(F.explode(F.array(*[F.struct(F.lit(k).alias("state"), F.col(f"p_{k}").alias("p"))
+                                           for k in STATES])).alias("x")).select("x.*")
+    _b = _long.groupBy("state", F.least(F.floor(F.col("p") * 10), F.lit(9)).alias("bin")).count().toPandas()
+    _b["pct"] = 100 * _b["count"] / _b.groupby("state")["count"].transform("sum")
+    _bins.append(_b.assign(graph=_g, group=_grp))
+    _q = _long.groupBy("state").agg(
+        F.count("*").alias("n"), F.avg("p").alias("mean"),
+        F.percentile_approx("p", [0.1, 0.25, 0.5, 0.75, 0.9], 10000).alias("q")).toPandas()
+    for _i, _name in enumerate(["p10", "p25", "p50", "p75", "p90"]):
+        _q[_name] = _q["q"].str[_i]
+    _quants.append(_q.drop(columns="q").assign(graph=_g, group=_grp))
+prob_bins = pd.concat(_bins)
+prob_bins["band"] = prob_bins["bin"].map(lambda b: f"{b / 10:.1f}-{(b + 1) / 10:.1f}")
+prob_bins = prob_bins.sort_values(["graph", "group", "state", "bin"])
+prob_quants = pd.concat(_quants)[["graph", "group", "state", "n", "mean", "p10", "p25", "p50", "p75", "p90"]]
+print("=== predicted P(state): quantiles over scored components ===")
+print(prob_quants.set_index(["state", "graph", "group"]).loc[STATES].round(3).to_string())
+print()
+print("=== predicted P(state): % of components per 0.1 band ===")
+print(prob_bins.pivot_table(index=["state", "band"], columns=["graph", "group"], values="pct", fill_value=0)
+      .reindex(STATES, level=0).round(1).to_string())
+print()
+
+# COMMAND ----------
+
+_fig, _axes = plt.subplots(1, 4, figsize=(14, 3.2), sharey=True)
+_styles = {(EXT_NAME, "all"): ("#590094", "-"), (EXT_NAME, "fully mapped"): ("#590094", "--"),
+           (EXT_NAME, "partly mapped"): ("#590094", ":"), (OURS, "all"): ("#4A535F", "-")}
+for _ax, _k in zip(_axes, STATES):
+    for (_g, _grp), (_c, _ls) in _styles.items():
+        _d = prob_bins[(prob_bins["graph"] == _g) & (prob_bins["group"] == _grp) & (prob_bins["state"] == _k)]
+        if len(_d):
+            _d = _d.set_index("bin")["pct"].reindex(range(10), fill_value=0)
+            _ax.plot([b / 10 + 0.05 for b in _d.index], _d.values, color=_c, linestyle=_ls, linewidth=2,
+                     label=f"{_g}: {_grp}")
+    _ax.set_title(f"P({_k})")
+    _ax.set_xlim(0, 1)
+    _ax.set_xlabel("predicted probability")
+    for _sp in ("top", "right"):
+        _ax.spines[_sp].set_visible(False)
+_axes[0].set_ylabel("% of components")
+_axes[0].legend(loc="upper center", bbox_to_anchor=(2.3, 1.45), ncol=4, frameon=False)
+plt.tight_layout()
+plt.show()
+
+# COMMAND ----------
+
+# MAGIC %md ### AUC on judged components
+# MAGIC As IDGraph_Graph_Eval: each state against the rest, plus 2+ persons (mixed + both) and spread (fragmented +
+# MAGIC both), over all sizes and within size bands (size alone predicts much of it; the within-size rows show what the
+# MAGIC tokens add). Theirs: judged sampled components per group; ours: judged eval-half components.
+
+# COMMAND ----------
+
+_auc_targets = {
+    "exact": (F.col("state") == 0, F.col("p_exact")),
+    "fragmented": (F.col("state") == 1, F.col("p_fragmented")),
+    "mixed": (F.col("state") == 2, F.col("p_mixed")),
+    "both": (F.col("state") == 3, F.col("p_both")),
+    "2+ persons (mixed + both)": (F.col("state") >= 2, F.col("p_mixed") + F.col("p_both")),
+    "spread (fragmented + both)": (F.col("state").isin(1, 3), F.col("p_fragmented") + F.col("p_both")),
+}
+_auc_sizes = [("all", 2, GIANT_MIN_SIZE)] + SIZE_BANDS
+_auc_eval = BinaryClassificationEvaluator(rawPredictionCol="score", labelCol="label", metricName="areaUnderROC")
+_rows = []
+for _g, _grp, _df in _dists:
+    _jd = _df.filter(F.col("n_single") >= 2).cache()
+    for _band, _lo, _hi in _auc_sizes:
+        _b = _jd.filter((F.col("size") >= _lo) & (F.col("size") < _hi))
+        for _t, (_y, _p) in _auc_targets.items():
+            _d = _b.select(_y.cast("double").alias("label"), _p.alias("score"))
+            _n_pos = _d.agg(F.sum("label")).first()[0] or 0
+            _n = _d.count()
+            _auc = _auc_eval.evaluate(_d) if 0 < _n_pos < _n else float("nan")
+            _rows.append({"graph": _g, "group": _grp, "target": _t, "size": _band, "n": _n,
+                          "pos_pct": 100 * _n_pos / max(_n, 1), "auc": _auc})
+    _jd.unpersist()
+model_auc = pd.DataFrame(_rows)
+print("=== AUC on judged components, all sizes ===")
+print(model_auc[model_auc["size"] == "all"].pivot_table(index="target", columns=["graph", "group"], values="auc",
+                                                        sort=False).round(3).to_string())
+print()
+for (_g, _grp), _d in model_auc.groupby(["graph", "group"], sort=False):
+    print(f"=== AUC by component size: {_g}: {_grp} ===")
+    print(_d.pivot(index="target", columns="size", values="auc")[[b for b, _, _ in _auc_sizes]]
+          .reindex(list(_auc_targets)).round(3).to_string())
+    print()
+
+# COMMAND ----------
+
+# MAGIC %md ### Calibration on judged components
+# MAGIC As IDGraph_Graph_Eval: per state, judged components grouped by predicted P in 0.05 bands; mean predicted vs
+# MAGIC share actually in that state. On the diagonal = calibrated.
+
+# COMMAND ----------
+
+_rows = []
+for _g, _grp, _df in _dists:
+    _jd = _df.filter(F.col("n_single") >= 2)
+    for _i, _k in enumerate(STATES):
+        _cb = (_jd.withColumn("p_c", F.col(f"p_{_k}"))
+               .groupBy((F.least(F.floor(F.col("p_c") * 20), F.lit(19)) / 20).alias("band"))
+               .agg(F.count("*").alias("n"), F.avg("p_c").alias("predicted"),
+                    F.avg((F.col("state") == _i).cast("double")).alias("actual")).toPandas().sort_values("band"))
+        _rows += [{"graph": _g, "group": _grp, "state": _k, "p_band": f"{b:.2f}-{b + 0.05:.2f}", "n": int(n),
+                   "predicted": pr, "actual": ac}
+                  for b, n, pr, ac in zip(_cb["band"], _cb["n"], _cb["predicted"], _cb["actual"])]
+model_cal = pd.DataFrame(_rows)
+print("=== calibration on judged components, by predicted band ===")
+print(model_cal.round(3).to_string(index=False))
+print()
+
+# COMMAND ----------
+
+_fig, _axes = plt.subplots(1, 4, figsize=(14, 3.6), sharex=True, sharey=True)
+for _ax, _k in zip(_axes, STATES):
+    _ax.plot([0, 1], [0, 1], color="#A9B0BA", linewidth=1)
+    for (_g, _grp), (_c, _ls) in _styles.items():
+        # Bands with fewer than 30 judged components are left out (too noisy to read).
+        _d = model_cal[(model_cal["graph"] == _g) & (model_cal["group"] == _grp) & (model_cal["state"] == _k)
+                       & (model_cal["n"] >= 30)]
+        if len(_d):
+            _ax.plot(_d["predicted"], _d["actual"], color=_c, linestyle=_ls, linewidth=2, marker="o", markersize=4,
+                     label=f"{_g}: {_grp}")
+    _ax.set_title(f"{_k}")
+    _ax.set_xlim(0, 1)
+    _ax.set_ylim(0, 1)
+    _ax.set_xlabel("predicted P")
+    for _sp in ("top", "right"):
+        _ax.spines[_sp].set_visible(False)
+_axes[0].set_ylabel("actual share")
+_axes[0].legend(loc="upper center", bbox_to_anchor=(2.3, 1.4), ncol=4, frameon=False)
+plt.tight_layout()
+plt.show()
+
+# COMMAND ----------
+
 # MAGIC %md ## Full tables as CSV
 
 # COMMAND ----------
 
 for _name, _df in [("coverage", coverage), ("states_cmp", states_cmp), ("pairs_cmp", pairs_cmp),
                    ("span_cmp", span_cmp), ("pairs_agree", pairs_agree), ("model_states", model_states),
-                   ("model_check", model_check)]:
+                   ("model_check", model_check), ("prob_quants", prob_quants), ("prob_bins", prob_bins),
+                   ("model_auc", model_auc), ("model_cal", model_cal)]:
     print(f"--- {_name} ---")
     print(_df.assign(ext=EXT_NAME, ours=OURS).to_csv(index=False))
