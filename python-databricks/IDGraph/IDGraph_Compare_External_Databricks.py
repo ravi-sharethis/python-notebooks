@@ -7,8 +7,9 @@
 # MAGIC no such nodes).
 # MAGIC
 # MAGIC **Inputs**
-# MAGIC - `EXT_PATH`: their components, parquet: `id`, `component`, `id_type` (md5, ios, android, id5, estid, ttd, sha1,
-# MAGIC   sha256)
+# MAGIC - `EXT_PATH`: their components, parquet or delta: `id`, `id_type` (md5, ios, android, id5, estid, ttd, sha1,
+# MAGIC   sha256) and a component id column (`EXT_COMPONENT_COL`). Saved results are reused by `EXT_NAME`: give every
+# MAGIC   new table its own name
 # MAGIC - `OURS`: one of our connected-components results, delta: `id` ("<type>:<value>"), `component`, `component_size`
 # MAGIC - the Affinity crosswalk: a HEM (md5), IDFA (ios) or AAID (android) node is labelled when it matches exactly one
 # MAGIC   person, as in IDGraph_Graph_Eval (same saved labels)
@@ -54,7 +55,7 @@ import sys
 sys.path.append(os.path.abspath(".."))
 
 from pyspark.sql import functions as F
-from staging_df import _path_exists, stage_dataframe
+from staging_df import _path_exists, spark_read_parquet_or_delta, stage_dataframe
 
 # COMMAND ----------
 
@@ -73,6 +74,9 @@ EXT_PATH = dbutils.widgets.get("EXT_PATH").strip()
 # Short name for their graph, used in output paths and tables.
 dbutils.widgets.text("EXT_NAME", "pdx_20261009")
 EXT_NAME = dbutils.widgets.get("EXT_NAME").strip()
+# Their component id column: "component" in all-components/merged, "pdx_id" in pdx-id-state/merged.
+dbutils.widgets.text("EXT_COMPONENT_COL", "component")
+EXT_COMPONENT_COL = dbutils.widgets.get("EXT_COMPONENT_COL").strip()
 # Our graph to compare with: IDGraph5, IDGraph5_targeted or IDGraph5_targeted_giant.
 dbutils.widgets.text("OURS", "IDGraph5_targeted_giant")
 OURS = dbutils.widgets.get("OURS").strip()
@@ -241,7 +245,12 @@ def type_counts_fn(ours_df, spark=None, write_path=None):
     return ours_df.groupBy(_type("node_id").alias("type")).agg(F.count("*").alias("n"))
 
 
-ext_nodes = ext_nodes_fn(spark.read.parquet(EXT_PATH), spark=spark, write_path=EXT_NODES_PATH)
+_ext_raw = spark_read_parquet_or_delta(EXT_PATH, spark)
+if "is_super_node" in _ext_raw.columns:
+    print(f"{EXT_NAME}: is_super_node counts\n"
+          + _ext_raw.groupBy("is_super_node").count().toPandas().to_string(index=False))
+_ext_raw = _ext_raw.select("id", "id_type", F.col(EXT_COMPONENT_COL).alias("component"))
+ext_nodes = ext_nodes_fn(_ext_raw, spark=spark, write_path=EXT_NODES_PATH)
 ours_nodes = spark.read.format("delta").load(OURS_PATH).select(
     F.col("id").alias("node_id"), F.col("component").cast("string").alias("component"), "component_size")
 afs_labels = afs_labels_fn(spark.read.parquet(AFFINITY_CROSSWALK_PATH), spark=spark, write_path=AFS_LABELS_PATH)
