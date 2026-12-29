@@ -1499,3 +1499,20 @@ Normal TTD per key differs by source: outside the giant 80% of id5 keys have 0 T
 - `IDGraph_Graph_Eval`: widget `KEY_BAND` (default 1). Link tokens carry the band of the pair's smallest key: k2, k3-4, k5-8, k9+ (e.g. `link tapad HEM-HEM k3-4`). Output under `IDGraph_eval/<graph>/sample15_kb/`; `KEY_BAND = 0` reads the first runs' pairs as before.
 - New section 4b `token_weights`: per token, the weight for each state; importance = (largest - smallest weight across states) x the token's standard deviation on fit-half judged components; for link tokens, the implied rate = the model's P(one person) for a 2-node component made of just that link, next to the observed rate = same person / labelled pairs of that class (same / (same + different)).
 - Run order: Build_Targeted SCOPE none, then all, then giant (all and giant only compute the new pairs; their builds are reused). Then Graph_Eval: IDGraph5 with empty MODEL_PATH (fits), then the two targeted graphs with MODEL_PATH = `IDGraph_eval/IDGraph5/sample15_kb/states_model`.
+
+**Result: key-band runs (2026-12-28).** Build_Targeted SCOPE none / all / giant wrote eval pairs (sampled components: IDGraph5 277M id5 / 545M tapad / 102M liid; everywhere 261 / 617 / 135M; giant only 314 / 734 / 177M). Graph eval with KEY_BAND = 1, IDGraph5's model (217 tokens) on all three.
+
+| graph | exact | fragmented | mixed | both | first run (exact) | check, pred. / actual exact |
+|---|---|---|---|---|---|---|
+| IDGraph5 | 42.7M | 140.6M | 9.9M | 116.8M | 45.2M | 10.5 / 10.6 |
+| everywhere | 48.4M | 159.4M | 11.1M | 131.2M | 51.0M | 11.0 / 10.5 |
+| giant only | 48.5M | 159.2M | 11.6M | 136.5M | 51.2M | 10.2 / 10.0 |
+
+- Same ranking as the first run: giant only vs everywhere, same exact, ~5.8M more over-merged (mixed + both), for 256M fewer lone nodes. Recommendation unchanged.
+- AUC (eval-half judged components): 0.58-0.67 over all sizes; within a size band 0.50-0.60 below 20 nodes (size 2: fragmented 0.50, 2+ persons 0.57), 0.57-0.70 at 20+. At a fixed size, links and nodes add little.
+- Token weights: link weights are about ±0.01 per pair; the most important features are node tapad:HEM, node tapad:IDFA and log2 size. The model's implied rates are flat (49-66%) while observed pair rates spread widely and fall with key size: tapad HEM-HEM k2 66% -> k9+ 55% (model 66 -> 62), tapad HEM-IDFA k2 47% -> k9+ 31% (model 49 -> 62), liid AAID-IDFA k9+ 23% (model 64). Reason: a big component holds hundreds of pairs, so each pair gets a tiny weight. Conclusion: the states model is fine for comparing graphs (calibrated, same ranking), but it does not tell which link classes are good; that is in the pair rates.
+- Databricks truncates the printed token table; the CSV cell holds the full one.
+
+**Idea considered and dropped (2026-12-28): LINK_FEATURES.** Feed links to the states model as shares of the component's links (not counts), optionally with each component's weakest / mean pair rate, so link classes could earn real weights. Built and toy-checked, then removed before pushing: not worth the extra mode now. The finding stands: per-class link quality is read from the pair rates (slide 5 / IDGraph_Edge_Labels), the states model compares graphs.
+
+**Graph eval labels straight from the crosswalk (code 2026-12-28, toy-checked).** `IDGraph_Graph_Eval` no longer reads `IDGraph5/component_quality/{tune,holdout}/matched_nodes`. It reads the Affinity crosswalk (`AFFINITY_CROSSWALK_PATH`, working copy `afs_crosswalk_20261008`; prod path commented below it), maps hem/md5 -> HEM_MD5, android -> AAID, ios -> IDFA as IDGraph_Edge_Labels does, and keeps a node when it matches exactly one AFS_INDIVIDUAL_ID. Saved once, shared by every graph, at `IDGraph_eval/afs_labels_20261008`. Same rule as before (matched_nodes from both splits, one person, conflicting persons dropped); on a toy crosswalk with duplicate rows, double-matched nodes and ignored row types the labels match exactly. So IDGraph_Component_Quality is no longer needed by anything in use; IDGraph_Edge_Labels stays for the link weights. Existing `node_labels` staged under `sample15_kb` are reused (same content).

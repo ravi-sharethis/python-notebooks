@@ -15,7 +15,8 @@
 # MAGIC - `LINK_PATHS`: per source, every pair of nodes sharing a key, parquet: `node_a`, `node_b` (each pair once), and
 # MAGIC   `key_size` (nodes in that key) when KEY_BAND is on. Note: connected components need only a star per key, but
 # MAGIC   the model counts every pair within a key (a 4-node key = 6 pairs), so big keys weigh more. Kept for now.
-# MAGIC - `LABEL_PATHS`: Affinity matches, parquet: `node_id`, `afs_ids` (a node is labelled when it matches one person)
+# MAGIC - `AFFINITY_CROSSWALK_PATH`: the Affinity crosswalk (`Type`, `Subtype`, `ID`, `AFS_INDIVIDUAL_ID`). A HEM (md5),
+# MAGIC   IDFA (ios) or AAID (android) node is labelled when the crosswalk matches it to exactly one person.
 # MAGIC
 # MAGIC **Method:** SAMPLE_PCT% of components (hash of the component id), split into fit / eval halves (second hash).
 # MAGIC Features per component: token counts -- `link <sources> <type pair> <key band>` per pair (a pair linked by 2+
@@ -97,10 +98,21 @@ GRAPHS = {
 }
 NODES_PATH, _links_root = GRAPHS[GRAPH_NAME]
 LINK_PATHS = {s: f"{_links_root}/pairs_{s}" for s in ["id5", "liid", "tapad"]}
-LABEL_PATHS = [
-    "s3://data-science-research/ravi/IDGraph5/component_quality/tune/matched_nodes",
-    "s3://data-science-research/ravi/IDGraph5/component_quality/holdout/matched_nodes",
+AFFINITY_RDATE = "20261008"
+# Working copy of the 20261008 crosswalk -- use this for now.
+AFFINITY_CROSSWALK_PATH = f"s3://data-science-research/ravi/afs_crosswalk_{AFFINITY_RDATE}"
+# Prod / original location -- switch back to this when moving to prod:
+# AFFINITY_CROSSWALK_PATH = (
+#     f"s3://data-science-research/affinity_matching/DCR/refresh/{AFFINITY_RDATE}/crosswalk/all_id_to_afs_id"
+# )
+# Our node type -> (crosswalk Type, Subtype or None), as IDGraph_Edge_Labels_Databricks.py.
+CW_TYPE_MAP = [
+    ("HEM_MD5", "hem", "md5"),
+    ("HARDWARE_ANDROID_AD_ID", "android", None),
+    ("HARDWARE_IDFA", "ios", None),
 ]
+# One label per node, shared by every graph.
+AFS_LABELS_PATH = f"s3://data-science-research/ravi/IDGraph_eval/afs_labels_{AFFINITY_RDATE}"
 OUT_PATH = f"s3://data-science-research/ravi/IDGraph_eval/{GRAPH_NAME}/sample{SAMPLE_PCT}{'_kb' if KEY_BAND else ''}"
 
 TYPE_SHORT = {"HEM_MD5": "HEM", "HARDWARE_IDFA": "IDFA", "HARDWARE_ANDROID_AD_ID": "AAID"}
@@ -114,7 +126,7 @@ LR_REG_PARAM = 0.001
 STATES = ["exact", "fragmented", "mixed", "both"]
 STATE_COLORS = ["#590094", "#B48FD9", "#F2A65A", "#C2410C"]
 
-_inputs = [NODES_PATH] + list(LINK_PATHS.values()) + LABEL_PATHS + ([MODEL_PATH] if MODEL_PATH else [])
+_inputs = [NODES_PATH] + list(LINK_PATHS.values()) + [AFFINITY_CROSSWALK_PATH] + ([MODEL_PATH] if MODEL_PATH else [])
 _missing = [p for p in _inputs if not _path_exists(p)]
 assert not _missing, f"missing inputs: {_missing}"
 print(f"graph evaluation of {GRAPH_NAME}: {SAMPLE_PCT}% of components, sources {list(LINK_PATHS)} -> {OUT_PATH}")
@@ -159,21 +171,32 @@ _half = F.when(F.pmod(F.xxhash64(F.concat(F.lit(SPLIT_SALT), F.col("component"))
 # COMMAND ----------
 
 # MAGIC %md ## 1. Labels: each labelled node's person, and how many components each person is spread over
-# MAGIC Spread is counted on the WHOLE graph (singletons included), so a person half outside the sample still counts.
+# MAGIC From the crosswalk: a node is labelled when it matches exactly one Affinity person (a node matching 2+
+# MAGIC persons is not used). Spread is counted on the WHOLE graph (singletons included), so a person half outside the
+# MAGIC sample still counts.
 
 # COMMAND ----------
 
 
 @stage_dataframe(write_format="parquet")
-def node_labels_fn(nodes_df, label_dfs, spark=None, write_path=None):
-    labels = None
-    for m in label_dfs:
-        m = m.filter(F.size("afs_ids") == 1).select("node_id", F.col("afs_ids")[0].cast("string").alias("afs_id"))
-        labels = m if labels is None else labels.unionByName(m)
-    # A node matched to one person in each label set but to different persons is dropped.
-    labels = labels.groupBy("node_id").agg(F.min("afs_id").alias("afs_id"), F.countDistinct("afs_id").alias("n"))
-    labels = labels.filter(F.col("n") == 1).drop("n")
-    return nodes_df.join(labels, on="node_id").select("node_id", "component", "afs_id")
+def afs_labels_fn(cw_df, spark=None, write_path=None):
+    parts = []
+    for node_type, cw_type, cw_subtype in CW_TYPE_MAP:
+        c = cw_df.filter(F.col("Type") == cw_type)
+        if cw_subtype is not None:
+            c = c.filter(F.col("Subtype") == cw_subtype)
+        parts.append(c.select(F.concat(F.lit(f"{node_type}:"), F.col("ID")).alias("node_id"),
+                              F.col("AFS_INDIVIDUAL_ID").cast("string").alias("afs_id")))
+    cw = parts[0]
+    for c in parts[1:]:
+        cw = cw.unionByName(c)
+    return (cw.groupBy("node_id").agg(F.min("afs_id").alias("afs_id"), F.countDistinct("afs_id").alias("n"))
+            .filter(F.col("n") == 1).drop("n"))
+
+
+@stage_dataframe(write_format="parquet")
+def node_labels_fn(nodes_df, labels_df, spark=None, write_path=None):
+    return nodes_df.join(labels_df, on="node_id").select("node_id", "component", "afs_id")
 
 
 @stage_dataframe(write_format="parquet")
@@ -182,7 +205,8 @@ def person_spread_fn(labels_df, spark=None, write_path=None):
 
 
 nodes = spark.read.format("delta").load(NODES_PATH).select(F.col("id").alias("node_id"), "component", "component_size")
-node_labels = node_labels_fn(nodes, [_read(p) for p in LABEL_PATHS], spark=spark, write_path=f"{OUT_PATH}/node_labels")
+afs_labels = afs_labels_fn(spark.read.parquet(AFFINITY_CROSSWALK_PATH), spark=spark, write_path=AFS_LABELS_PATH)
+node_labels = node_labels_fn(nodes, afs_labels, spark=spark, write_path=f"{OUT_PATH}/node_labels")
 person_spread = person_spread_fn(node_labels, spark=spark, write_path=f"{OUT_PATH}/person_spread")
 
 # COMMAND ----------
