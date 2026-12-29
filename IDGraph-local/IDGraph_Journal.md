@@ -1516,3 +1516,17 @@ Normal TTD per key differs by source: outside the giant 80% of id5 keys have 0 T
 **Idea considered and dropped (2026-12-28): LINK_FEATURES.** Feed links to the states model as shares of the component's links (not counts), optionally with each component's weakest / mean pair rate, so link classes could earn real weights. Built and toy-checked, then removed before pushing: not worth the extra mode now. The finding stands: per-class link quality is read from the pair rates (slide 5 / IDGraph_Edge_Labels), the states model compares graphs.
 
 **Graph eval labels straight from the crosswalk (code 2026-12-28, toy-checked).** `IDGraph_Graph_Eval` no longer reads `IDGraph5/component_quality/{tune,holdout}/matched_nodes`. It reads the Affinity crosswalk (`AFFINITY_CROSSWALK_PATH`, working copy `afs_crosswalk_20261008`; prod path commented below it), maps hem/md5 -> HEM_MD5, android -> AAID, ios -> IDFA as IDGraph_Edge_Labels does, and keeps a node when it matches exactly one AFS_INDIVIDUAL_ID. Saved once, shared by every graph, at `IDGraph_eval/afs_labels_20261008`. Same rule as before (matched_nodes from both splits, one person, conflicting persons dropped); on a toy crosswalk with duplicate rows, double-matched nodes and ignored row types the labels match exactly. So IDGraph_Component_Quality is no longer needed by anything in use; IDGraph_Edge_Labels stays for the link weights. Existing `node_labels` staged under `sample15_kb` are reused (same content).
+
+## 20. Comparing a graph built elsewhere (code 2026-12-29, toy-checked)
+
+A worker's graph (`s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids/all-components/merged/20261009/`) is only node -> component: `id`, `component`, `id_type` (ttd, ios, android, md5, sha1, sha256, estid, id5). It also breaks the giant. New notebook `IDGraph_Compare_External` compares it with one of ours without touching the pipeline. No model: the states model needs links, and this graph has none. Labels only.
+
+- **IDs:** md5 -> HEM_MD5, ios -> IDFA, android -> AAID and id5 -> ID5_UID are in our format. A sample check found their md5 / ios / android in the crosswalk as they are (22% / 8% / 11% of one file's nodes). estid = our ST; the coverage table shows whether the format matches. Their ttd is base64 of a 32-byte hash, while ours are raw UUIDs, so it can't match until we know their hash. Their ttd, sha1 and sha256 keep their own prefix: they shape their components but never match ours.
+- **Common nodes:** labelled nodes in both graphs. Every label measure uses only these. If their table lists no lone nodes, our lone nodes are dropped too, so "elsewhere" means the same on both sides.
+- **Measures:**
+  - coverage per type;
+  - states of judged components (2+ common labelled nodes) by size;
+  - pair precision (together -> same person) and recall (same person -> together) over common labelled nodes;
+  - with no labels, how many of the other graph's components each component's shared nodes fall in, and together-pairs shared.
+- **Sampling:** read the whole directory. One file or a row limit cuts components and fakes fragmentation.
+- **Comparisons:** compare with IDGraph5_targeted_giant (recommended) and IDGraph5_targeted. Both break the giant, so there is no point comparing with IDGraph5.
