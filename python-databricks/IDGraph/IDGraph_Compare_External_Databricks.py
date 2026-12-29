@@ -55,7 +55,17 @@ import sys
 sys.path.append(os.path.abspath(".."))
 
 from pyspark.sql import functions as F
-from staging_df import _path_exists, spark_read_parquet_or_delta, stage_dataframe
+from staging_df import spark_read_parquet_or_delta, stage_dataframe
+
+
+def _path_exists(path):
+    # The notebook's own dbutils: staging_df._path_exists builds a DBUtils of its own, which fails on some clusters
+    # (every path then reads as missing).
+    try:
+        dbutils.fs.ls(path)
+        return True
+    except Exception:
+        return False
 
 # COMMAND ----------
 
@@ -69,13 +79,13 @@ from pyspark.ml import PipelineModel
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from pyspark.ml.functions import array_to_vector, vector_to_array
 
-dbutils.widgets.text("EXT_PATH", "s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids/all-components/merged/20261009/")
+dbutils.widgets.text("EXT_PATH", "s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids/pdx-id-state/merged/")
 EXT_PATH = dbutils.widgets.get("EXT_PATH").strip()
 # Short name for their graph, used in output paths and tables.
-dbutils.widgets.text("EXT_NAME", "pdx_20261009")
+dbutils.widgets.text("EXT_NAME", "pdx_id_state")
 EXT_NAME = dbutils.widgets.get("EXT_NAME").strip()
 # Their component id column: "component" in all-components/merged, "pdx_id" in pdx-id-state/merged.
-dbutils.widgets.text("EXT_COMPONENT_COL", "component")
+dbutils.widgets.text("EXT_COMPONENT_COL", "pdx_id")
 EXT_COMPONENT_COL = dbutils.widgets.get("EXT_COMPONENT_COL").strip()
 # Our graph to compare with: IDGraph5, IDGraph5_targeted or IDGraph5_targeted_giant.
 dbutils.widgets.text("OURS", "IDGraph5_targeted_giant")
