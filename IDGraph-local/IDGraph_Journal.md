@@ -1537,3 +1537,29 @@ A worker's graph (`s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids
   - **Split:** fully mapped (every node in our graph) vs partly mapped. Each group gets expected states and predicted vs actual on judged components, so the check shows where the scores can be trusted.
   - **Side by side:** ours is shown from Graph_Eval's saved scores.
   - **Also reported** for each group and ours: the distribution of predicted P per state (quantiles, 0.1 bands, chart); AUC on judged components (six targets, overall and by size band, as Graph_Eval); calibration curves (0.05 bands, chart; bands with 30+ judged components).
+
+**First run vs IDGraph5_targeted_giant (2026-12-29).** Read: their graph is worse by Affinity labels. It keeps a giant, and outside the giant it mixes people more and keeps fewer same-person pairs together. Do not use our model's expected counts for it.
+
+- **Their graph:** 316.4M nodes (without sha1 / sha256), no lone nodes listed. **Largest component 168.5M nodes** (53% of their nodes), so this table does not break the giant. Ask the worker whether it comes before their giant-breaking step.
+- **Their nodes found in ours:** HEM 87%, IDFA 36%, AAID 33%, ID5 19%, ST 12% (same format, mostly nodes we don't have), TTD 0% (different hash).
+- **Shared labelled nodes:** 1.88M nodes, 1.75M persons. 89.9% of them are in their giant.
+
+| on shared labelled nodes | theirs | ours (giant only) |
+|---|---|---|
+| judged components | 14,782 | 79,737 |
+| exact / fragmented / mixed / both | 27.9 / 2.1 / 60.0 / 10.0% | 32.5 / 4.0 / 52.2 / 11.3% |
+| pair precision (together -> same person) | 34.7% | 39.8% |
+| pair recall (same person -> together; a pair in a giant counts as apart) | 4.8% | 27.9% |
+
+- **By size:** ours has more exact in every size band (5-9: 41.3 vs 31.8%; 20+: 28.1 vs 15.2%).
+- **Agreement (no labels):**
+  - 87% of their components (outside the giant, 2+ shared nodes) span 2+ of ours, 22% span 5+;
+  - 93% of ours sit in one of theirs (mostly the giant);
+  - 12.9% of their together-pairs are together in ours, 11.3% the reverse.
+- **States model on their graph: does not transfer.** Don't quote its expected counts (7.3M exact of 46.2M components).
+  - On their judged components it predicts mixed 3.8% vs actual 48.8%, fragmented 40.9% vs 4.4%.
+  - AUC 0.53 (ours 0.65). P(exact) is 0.15-0.16 for almost every component, so the model is effectively reading size only.
+  - Cause: their components are held together by nodes and links we don't have. On average 2.7% of a component's nodes are in ours; only 0.18M of 46M components are fully mapped.
+  - The fully mapped ones (315 judged) are off too: mixed 3.4% predicted vs 32.4% actual.
+- **Not run vs IDGraph5_targeted:** it wouldn't change the read.
+- **Deck:** slide 13, "A graph built elsewhere".
