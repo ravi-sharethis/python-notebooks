@@ -54,7 +54,7 @@ import sys
 # staging_df.py lives one level up, in python-databricks/.
 sys.path.append(os.path.abspath(".."))
 
-from pyspark.sql import functions as F
+from pyspark.sql import Window, functions as F
 from staging_df import spark_read_parquet_or_delta, stage_dataframe
 
 
@@ -208,6 +208,8 @@ def _pairs(n):
 @stage_dataframe(write_format="parquet")
 def ext_nodes_fn(raw_df, spark=None, write_path=None):
     t = F.coalesce(_ext_type_map[F.col("id_type")], F.concat(F.lit("EXT_"), F.upper("id_type")))
+    # One row per listed node: a state table can repeat a node (one row per datasource / date).
+    raw_df = raw_df.select("id", "id_type", F.col("component").cast("string").alias("component")).distinct()
     # listed_size counts every node they list (sha1 / sha256 too): it says whether their table has lone nodes.
     listed = raw_df.groupBy(F.col("component").cast("string").alias("component")).agg(
         F.count("*").alias("listed_size"))
@@ -468,7 +470,10 @@ def ext_links_fn(parts, sample_df, key_sizes_df, spark=None, write_path=None):
     m = parts[0]
     for p in parts[1:]:
         m = m.unionByName(p)
-    m = (m.select("source", "key", "node_id").join(sample_df.select("node_id", "component"), on="node_id")
+    m = m.select("source", "key", "node_id").join(sample_df.select("node_id", "component"), on="node_id")
+    # Only a key with 2+ of their nodes in one component can give a pair: drop the rest before the self-join.
+    m = (m.withColumn("_n", F.count("*").over(Window.partitionBy("source", "key", "component")))
+         .filter(F.col("_n") >= 2).drop("_n")
          .join(key_sizes_df, on=["source", "key"]))
     a = m.select("source", "key", "component", "key_size", F.col("node_id").alias("node_a"))
     b = m.select("source", "key", "component", F.col("node_id").alias("node_b"))
