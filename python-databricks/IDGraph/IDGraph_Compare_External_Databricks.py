@@ -205,20 +205,44 @@ def _pairs(n):
 # COMMAND ----------
 
 
+# One shuffle (join, groupBy or distinct) per staged step.
+
+
 @stage_dataframe(write_format="parquet")
-def ext_nodes_fn(raw_df, spark=None, write_path=None):
+def ext_super_fn(raw_df, spark=None, write_path=None):
+    return raw_df.groupBy("is_super_node").count()
+
+
+@stage_dataframe(write_format="parquet")
+def ext_listed_fn(raw_df, spark=None, write_path=None):
+    # One row per listed (node, component), every type: a state table can repeat a node (one row per datasource /
+    # date).
     t = F.coalesce(_ext_type_map[F.col("id_type")], F.concat(F.lit("EXT_"), F.upper("id_type")))
-    # One row per listed node: a state table can repeat a node (one row per datasource / date).
-    raw_df = raw_df.select("id", "id_type", F.col("component").cast("string").alias("component")).distinct()
-    # listed_size counts every node they list (sha1 / sha256 too): it says whether their table has lone nodes.
-    listed = raw_df.groupBy(F.col("component").cast("string").alias("component")).agg(
-        F.count("*").alias("listed_size"))
-    n = raw_df.filter(~F.col("id_type").isin(EXT_DROP_TYPES)).select(
-        F.concat(t, F.lit(":"), F.col("id")).alias("node_id"), F.col("component").cast("string").alias("component"))
-    # A node listed in 2+ components keeps the smallest id; counted below.
-    n = n.groupBy("node_id").agg(F.min("component").alias("component"), F.countDistinct("component").alias("n_comp"))
-    sizes = n.groupBy("component").agg(F.count("*").alias("component_size"))
-    return n.join(sizes, on="component").join(listed, on="component")
+    return raw_df.select(F.concat(t, F.lit(":"), F.col("id")).alias("node_id"), "id_type",
+                         F.col("component").cast("string").alias("component")).distinct()
+
+
+@stage_dataframe(write_format="parquet")
+def ext_listed_sizes_fn(listed_df, spark=None, write_path=None):
+    # Every node they list (sha1 / sha256 too): says whether their table has lone nodes.
+    return listed_df.groupBy("component").agg(F.count("*").alias("listed_size"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_node_comp_fn(listed_df, spark=None, write_path=None):
+    # A node listed in 2+ components keeps the smallest id. Rows are distinct (node, component), so count = components.
+    return (listed_df.filter(~F.col("id_type").isin(EXT_DROP_TYPES))
+            .groupBy("node_id").agg(F.min("component").alias("component"), F.count("*").alias("n_comp")))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_comp_sizes_fn(node_comp_df, spark=None, write_path=None):
+    return node_comp_df.groupBy("component").agg(F.count("*").alias("component_size"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_nodes_fn(node_comp_df, sizes_df, spark=None, write_path=None):
+    return node_comp_df.join(sizes_df, on="component")
 
 
 @stage_dataframe(write_format="parquet")
@@ -245,30 +269,53 @@ def matched_fn(ext_df, ours_df, spark=None, write_path=None):
 
 
 @stage_dataframe(write_format="parquet")
-def common_fn(ext_df, ours_df, labels_df, spark=None, write_path=None):
+def common_ext_fn(labels_df, ext_df, spark=None, write_path=None):
+    # Every labelled node, with their component (null where they don't have it).
     e = ext_df.select("node_id", F.col("component").alias("c_ext"), F.col("component_size").alias("size_ext"))
+    return labels_df.join(e, on="node_id", how="left")
+
+
+@stage_dataframe(write_format="parquet")
+def common_fn(common_ext_df, ours_df, spark=None, write_path=None):
     o = ours_df.select("node_id", F.col("component").alias("c_ours"), F.col("component_size").alias("size_ours"))
-    return (labels_df.join(e, on="node_id", how="left").join(o, on="node_id", how="left")
+    return (common_ext_df.join(o, on="node_id", how="left")
             .filter(F.col("c_ext").isNotNull() | F.col("c_ours").isNotNull()))
 
 
 @stage_dataframe(write_format="parquet")
-def type_counts_fn(ours_df, spark=None, write_path=None):
-    return ours_df.groupBy(_type("node_id").alias("type")).agg(F.count("*").alias("n"))
+def type_counts_fn(df, spark=None, write_path=None):
+    return df.groupBy(_type("node_id").alias("type")).agg(F.count("*").alias("n"))
 
 
+@stage_dataframe(write_format="parquet")
+def lab_type_counts_fn(common_all_df, spark=None, write_path=None):
+    return common_all_df.groupBy(_type("node_id").alias("type")).agg(
+        F.sum(F.col("c_ext").isNotNull().cast("long")).alias("labelled_ext"),
+        F.sum(F.col("c_ours").isNotNull().cast("long")).alias("labelled_ours"),
+        F.sum((F.col("c_ext").isNotNull() & F.col("c_ours").isNotNull()).cast("long")).alias("labelled_both"))
+
+
+_EXT_ROOT = f"{_R}/IDGraph_eval/compare/{EXT_NAME}"
 _ext_raw = spark_read_parquet_or_delta(EXT_PATH, spark)
 if "is_super_node" in _ext_raw.columns:
-    print(f"{EXT_NAME}: is_super_node counts\n"
-          + _ext_raw.groupBy("is_super_node").count().toPandas().to_string(index=False))
+    print(f"{EXT_NAME}: is_super_node counts\n" + ext_super_fn(
+        _ext_raw, spark=spark, write_path=f"{_EXT_ROOT}/super_node_counts").toPandas().to_string(index=False))
 _ext_raw = _ext_raw.select("id", "id_type", F.col(EXT_COMPONENT_COL).alias("component"))
-ext_nodes = ext_nodes_fn(_ext_raw, spark=spark, write_path=EXT_NODES_PATH)
+ext_listed = ext_listed_fn(_ext_raw, spark=spark, write_path=f"{_EXT_ROOT}/ext_listed")
+ext_listed_sizes = ext_listed_sizes_fn(ext_listed, spark=spark, write_path=f"{_EXT_ROOT}/ext_listed_sizes")
+ext_node_comp = ext_node_comp_fn(ext_listed, spark=spark, write_path=f"{_EXT_ROOT}/ext_node_comp")
+ext_comp_sizes = ext_comp_sizes_fn(ext_node_comp, spark=spark, write_path=f"{_EXT_ROOT}/ext_comp_sizes")
+ext_nodes = ext_nodes_fn(ext_node_comp, ext_comp_sizes, spark=spark, write_path=EXT_NODES_PATH)
 ours_nodes = spark.read.format("delta").load(OURS_PATH).select(
     F.col("id").alias("node_id"), F.col("component").cast("string").alias("component"), "component_size")
 afs_labels = afs_labels_fn(spark.read.parquet(AFFINITY_CROSSWALK_PATH), spark=spark, write_path=AFS_LABELS_PATH)
 matched = matched_fn(ext_nodes, ours_nodes, spark=spark, write_path=f"{OUT_PATH}/matched")
-common_all = common_fn(ext_nodes, ours_nodes, afs_labels, spark=spark, write_path=f"{OUT_PATH}/common")
+common_ext = common_ext_fn(afs_labels, ext_nodes, spark=spark, write_path=f"{_EXT_ROOT}/common_ext")
+common_all = common_fn(common_ext, ours_nodes, spark=spark, write_path=f"{OUT_PATH}/common")
 ours_type_counts = type_counts_fn(ours_nodes, spark=spark, write_path=f"{_R}/IDGraph_eval/compare/{OURS}_type_counts")
+ext_type_counts = type_counts_fn(ext_nodes, spark=spark, write_path=f"{_EXT_ROOT}/type_counts")
+matched_type_counts = type_counts_fn(matched, spark=spark, write_path=f"{OUT_PATH}/matched_type_counts")
+lab_type_counts = lab_type_counts_fn(common_all, spark=spark, write_path=f"{OUT_PATH}/lab_type_counts")
 
 # COMMAND ----------
 
@@ -277,23 +324,19 @@ ours_type_counts = type_counts_fn(ours_nodes, spark=spark, write_path=f"{_R}/IDG
 # COMMAND ----------
 
 _ext_stats = ext_nodes.agg(F.count("*").alias("n"), F.sum((F.col("n_comp") > 1).cast("long")).alias("multi"),
-                           F.min("component_size").alias("min_size"), F.max("component_size").alias("max_size"),
-                           F.min("listed_size").alias("min_listed")).first()
-EXT_HAS_LONE = _ext_stats["min_listed"] == 1
+                           F.min("component_size").alias("min_size"), F.max("component_size").alias("max_size")).first()
+EXT_HAS_LONE = ext_listed_sizes.agg(F.min("listed_size")).first()[0] == 1
 print(f"{EXT_NAME}: {_ext_stats['n']:,} nodes, {_ext_stats['multi']:,} listed in 2+ components (kept in one); "
       f"component sizes {_ext_stats['min_size']:,} .. {_ext_stats['max_size']:,} without {EXT_DROP_TYPES}; "
       f"lone nodes listed: {EXT_HAS_LONE}")
 
-_lab_by_type = common_all.groupBy(_type("node_id").alias("type")).agg(
-    F.sum(F.col("c_ext").isNotNull().cast("long")).alias("labelled_ext"),
-    F.sum(F.col("c_ours").isNotNull().cast("long")).alias("labelled_ours"),
-    F.sum((F.col("c_ext").isNotNull() & F.col("c_ours").isNotNull()).cast("long")).alias("labelled_both"))
+# A few rows per table: merged in pandas.
 coverage = (
-    ext_nodes.groupBy(_type("node_id").alias("type")).agg(F.count("*").alias("nodes_ext"))
-    .join(ours_type_counts.withColumnRenamed("n", "nodes_ours"), on="type", how="full")
-    .join(matched.groupBy(_type("node_id").alias("type")).agg(F.count("*").alias("nodes_both")), on="type", how="left")
-    .join(_lab_by_type, on="type", how="left")
-    .fillna(0).toPandas().sort_values("nodes_ext", ascending=False)
+    ext_type_counts.toPandas().rename(columns={"n": "nodes_ext"})
+    .merge(ours_type_counts.toPandas().rename(columns={"n": "nodes_ours"}), on="type", how="outer")
+    .merge(matched_type_counts.toPandas().rename(columns={"n": "nodes_both"}), on="type", how="left")
+    .merge(lab_type_counts.toPandas(), on="type", how="left")
+    .fillna(0).sort_values("nodes_ext", ascending=False)
 )
 coverage["pct_of_ext_in_ours"] = 100 * coverage["nodes_both"] / coverage["nodes_ext"].where(coverage["nodes_ext"] > 0)
 print(f"=== {EXT_NAME} vs {OURS}: nodes and labelled nodes per type ===")
@@ -412,13 +455,27 @@ print()
 # COMMAND ----------
 
 
+@stage_dataframe(write_format="parquet")
+def comp_pairs_fn(matched_df, spark=None, write_path=None):
+    # Matched nodes per (their component, our component).
+    return matched_df.groupBy("c_ext", "c_ours", "size_ext", "size_ours").agg(F.count("*").alias("n"))
+
+
+@stage_dataframe(write_format="parquet")
+def span_fn(comp_pairs_df, side, spark=None, write_path=None):
+    # Per component of one graph (2 .. GIANT_MIN_SIZE-1 nodes): matched nodes n, components of the other graph k.
+    return (comp_pairs_df.filter(_in_range(f"size_{side}"))
+            .groupBy(f"c_{side}").agg(F.sum("n").alias("n"), F.count("*").alias("k")))
+
+
+comp_pairs = comp_pairs_fn(matched, spark=spark, write_path=f"{OUT_PATH}/comp_pairs")
+spans = {s: span_fn(comp_pairs, s, spark=spark, write_path=f"{OUT_PATH}/span_{s}") for s in SIDES}
+
+
 def _span(side, other):
-    m = matched.filter(_in_range(f"size_{side}"))
-    per = m.groupBy(f"c_{side}").agg(F.count("*").alias("n"), F.countDistinct(f"c_{other}").alias("k")).filter(
-        F.col("n") >= 2)
     bucket = (F.when(F.col("k") == 1, "1").when(F.col("k") == 2, "2").when(F.col("k") <= 4, "3-4")
               .otherwise("5+"))
-    return per.groupBy(bucket.alias("other_components")).count().toPandas().assign(
+    return spans[side].filter(F.col("n") >= 2).groupBy(bucket.alias("other_components")).count().toPandas().assign(
         graph=SIDES[side], spans=SIDES[other])
 
 
@@ -430,11 +487,11 @@ print(span_cmp.round(1).to_string(index=False))
 print()
 
 _agree = {
-    "together_ext": matched.filter(_in_range("size_ext")).groupBy("c_ext").count(),
-    "together_ours": matched.filter(_in_range("size_ours")).groupBy("c_ours").count(),
-    "together_both": matched.filter(_in_range("size_ext") & _in_range("size_ours")).groupBy("c_ext", "c_ours").count(),
+    "together_ext": spans["ext"],
+    "together_ours": spans["ours"],
+    "together_both": comp_pairs.filter(_in_range("size_ext") & _in_range("size_ours")),
 }
-pairs_agree = pd.DataFrame([{k: int(v.agg(F.sum(_pairs("count"))).first()[0] or 0) for k, v in _agree.items()}])
+pairs_agree = pd.DataFrame([{k: int(v.agg(F.sum(_pairs("n"))).first()[0] or 0) for k, v in _agree.items()}])
 pairs_agree["pct_ext_pairs_also_ours"] = 100 * pairs_agree["together_both"] / pairs_agree["together_ext"]
 pairs_agree["pct_ours_pairs_also_ext"] = 100 * pairs_agree["together_both"] / pairs_agree["together_ours"]
 print("=== pairs of matched nodes together in each graph ===")
@@ -466,20 +523,39 @@ def ext_sample_fn(ext_df, matched_df, spark=None, write_path=None):
 
 
 @stage_dataframe(write_format="parquet")
-def ext_links_fn(parts, sample_df, key_sizes_df, spark=None, write_path=None):
+def ext_memb_fn(parts, sample_df, spark=None, write_path=None):
+    # Our key memberships of their sampled nodes.
     m = parts[0]
     for p in parts[1:]:
         m = m.unionByName(p)
-    m = m.select("source", "key", "node_id").join(sample_df.select("node_id", "component"), on="node_id")
+    return m.select("source", "key", "node_id").join(sample_df.select("node_id", "component"), on="node_id")
+
+
+@stage_dataframe(write_format="parquet")
+def ext_memb_multi_fn(memb_df, spark=None, write_path=None):
     # Only a key with 2+ of their nodes in one component can give a pair: drop the rest before the self-join.
-    m = (m.withColumn("_n", F.count("*").over(Window.partitionBy("source", "key", "component")))
-         .filter(F.col("_n") >= 2).drop("_n")
-         .join(key_sizes_df, on=["source", "key"]))
-    a = m.select("source", "key", "component", "key_size", F.col("node_id").alias("node_a"))
-    b = m.select("source", "key", "component", F.col("node_id").alias("node_b"))
-    pairs = (a.join(b, on=["source", "key", "component"]).filter(F.col("node_a") < F.col("node_b"))
-             .groupBy("component", "node_a", "node_b").agg(F.array_sort(F.collect_set("source")).alias("sources"),
-                                                           F.min("key_size").alias("key_size")))
+    return (memb_df.withColumn("_n", F.count("*").over(Window.partitionBy("source", "key", "component")))
+            .filter(F.col("_n") >= 2).drop("_n"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_memb_ks_fn(memb_df, key_sizes_df, spark=None, write_path=None):
+    return memb_df.join(key_sizes_df, on=["source", "key"])
+
+
+@stage_dataframe(write_format="parquet")
+def ext_key_pairs_fn(memb_df, spark=None, write_path=None):
+    # Every pair within a key, once per key.
+    a = memb_df.select("source", "key", "component", "key_size", F.col("node_id").alias("node_a"))
+    b = memb_df.select("source", "key", "component", F.col("node_id").alias("node_b"))
+    return (a.join(b, on=["source", "key", "component"]).filter(F.col("node_a") < F.col("node_b"))
+            .select("component", "node_a", "node_b", "source", "key_size"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_links_fn(key_pairs_df, spark=None, write_path=None):
+    pairs = key_pairs_df.groupBy("component", "node_a", "node_b").agg(
+        F.array_sort(F.collect_set("source")).alias("sources"), F.min("key_size").alias("key_size"))
     type_pair = F.concat_ws("-", F.array_sort(F.array(_short_type("node_a"), _short_type("node_b"))))
     return pairs.select("component", "node_a", "node_b", "sources",
                         F.concat_ws(" ", F.lit("link"), F.concat_ws("+", "sources"), type_pair,
@@ -487,30 +563,71 @@ def ext_links_fn(parts, sample_df, key_sizes_df, spark=None, write_path=None):
 
 
 @stage_dataframe(write_format="parquet")
-def ext_comp_labels_fn(sample_df, ext_df, labels_df, spark=None, write_path=None):
-    lab = ext_df.select("node_id", "component").join(labels_df, on="node_id")
-    spread = lab.groupBy("afs_id").agg(F.countDistinct("component").alias("n_spread"))
-    return (sample_df.select("node_id").join(lab, on="node_id").join(spread, on="afs_id")
-            .groupBy("component").agg(F.count("*").alias("n_single"), F.countDistinct("afs_id").alias("n_afs"),
-                                      F.max((F.col("n_spread") >= 2).cast("int")).alias("incomplete")))
+def ext_spread_fn(common_ext_df, spark=None, write_path=None):
+    # Their components per person, over their whole graph.
+    return (common_ext_df.filter(F.col("c_ext").isNotNull())
+            .groupBy("afs_id").agg(F.countDistinct("c_ext").alias("n_spread")))
 
 
 @stage_dataframe(write_format="parquet")
-def ext_tokens_fn(sample_df, links_df, labels_df, spark=None, write_path=None):
+def ext_sample_lab_fn(sample_df, common_ext_df, spark=None, write_path=None):
+    lab = common_ext_df.filter(F.col("c_ext").isNotNull()).select("node_id", "afs_id")
+    return sample_df.select("node_id", "component").join(lab, on="node_id")
+
+
+@stage_dataframe(write_format="parquet")
+def ext_sample_lab_spread_fn(sample_lab_df, spread_df, spark=None, write_path=None):
+    return sample_lab_df.join(spread_df, on="afs_id")
+
+
+@stage_dataframe(write_format="parquet")
+def ext_comp_labels_fn(sample_lab_spread_df, spark=None, write_path=None):
+    return sample_lab_spread_df.groupBy("component").agg(
+        F.count("*").alias("n_single"), F.countDistinct("afs_id").alias("n_afs"),
+        F.max((F.col("n_spread") >= 2).cast("int")).alias("incomplete"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_node_src_fn(links_df, spark=None, write_path=None):
+    # Sources that link each node.
     ends = links_df.select(F.explode(F.array("node_a", "node_b")).alias("node_id"), "sources")
-    node_src = ends.select("node_id", F.explode("sources").alias("source")).groupBy("node_id").agg(
+    return ends.select("node_id", F.explode("sources").alias("source")).groupBy("node_id").agg(
         F.concat_ws("+", F.array_sort(F.collect_set("source"))).alias("src"))
-    node_tok = (
-        sample_df.join(node_src, on="node_id", how="left")
-        .select("component", F.concat(F.lit("node "), F.coalesce("src", F.lit("")), F.lit(":"),
-                                      _short_type("node_id")).alias("token"))
-    )
-    toks = node_tok.unionByName(links_df.select("component", F.col("cls").alias("token")))
-    per = toks.groupBy("component", "token").agg(F.count("*").alias("n")).groupBy("component").agg(
+
+
+@stage_dataframe(write_format="parquet")
+def ext_node_tok_fn(sample_df, node_src_df, spark=None, write_path=None):
+    return (sample_df.join(node_src_df, on="node_id", how="left")
+            .select("component", F.concat(F.lit("node "), F.coalesce("src", F.lit("")), F.lit(":"),
+                                          _short_type("node_id")).alias("token")))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_tok_counts_fn(node_tok_df, links_df, spark=None, write_path=None):
+    toks = node_tok_df.unionByName(links_df.select("component", F.col("cls").alias("token")))
+    return toks.groupBy("component", "token").agg(F.count("*").alias("n"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_tok_map_fn(tok_counts_df, spark=None, write_path=None):
+    return tok_counts_df.groupBy("component").agg(
         F.map_from_entries(F.collect_list(F.struct("token", "n"))).alias("tokens"))
-    comps = sample_df.groupBy("component").agg(F.first("size").alias("size"), F.sum("in_ours").alias("n_in_ours"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_comps_fn(sample_df, spark=None, write_path=None):
+    return sample_df.groupBy("component").agg(F.first("size").alias("size"), F.sum("in_ours").alias("n_in_ours"))
+
+
+@stage_dataframe(write_format="parquet")
+def ext_comp_tok_fn(comps_df, tok_map_df, spark=None, write_path=None):
+    return comps_df.join(tok_map_df, on="component", how="left")
+
+
+@stage_dataframe(write_format="parquet")
+def ext_tokens_fn(comp_tok_df, labels_df, spark=None, write_path=None):
     return (
-        comps.join(per, on="component", how="left").join(labels_df, on="component", how="left")
+        comp_tok_df.join(labels_df, on="component", how="left")
         .fillna(0, subset=["n_single", "n_afs", "incomplete"])
         .withColumn("mapped", F.when(F.col("n_in_ours") == F.col("size"), "fully mapped").otherwise("partly mapped"))
     )
@@ -540,12 +657,25 @@ def ext_scores_fn(tokens_df, spark=None, write_path=None):
 
 
 ext_sample = ext_sample_fn(ext_nodes, matched, spark=spark, write_path=f"{EXT_MODEL_PATH}/sample_nodes")
-ext_links = ext_links_fn([spark.read.parquet(f"{MEMBERSHIPS_ROOT}/memberships_{s}") for s in SOURCES], ext_sample,
-                         spark.read.parquet(f"{MEMBERSHIPS_ROOT}/key_sizes"), spark=spark,
-                         write_path=f"{EXT_MODEL_PATH}/links")
-ext_comp_labels = ext_comp_labels_fn(ext_sample, ext_nodes, afs_labels, spark=spark,
-                                     write_path=f"{EXT_MODEL_PATH}/comp_labels")
-ext_tokens = ext_tokens_fn(ext_sample, ext_links, ext_comp_labels, spark=spark, write_path=f"{EXT_MODEL_PATH}/tokens")
+_M = EXT_MODEL_PATH
+_memb = ext_memb_fn([spark.read.parquet(f"{MEMBERSHIPS_ROOT}/memberships_{s}") for s in SOURCES], ext_sample,
+                    spark=spark, write_path=f"{_M}/memb")
+_memb = ext_memb_multi_fn(_memb, spark=spark, write_path=f"{_M}/memb_multi")
+_memb = ext_memb_ks_fn(_memb, spark.read.parquet(f"{MEMBERSHIPS_ROOT}/key_sizes"), spark=spark,
+                       write_path=f"{_M}/memb_ks")
+_key_pairs = ext_key_pairs_fn(_memb, spark=spark, write_path=f"{_M}/key_pairs")
+ext_links = ext_links_fn(_key_pairs, spark=spark, write_path=f"{_M}/links")
+_spread = ext_spread_fn(common_ext, spark=spark, write_path=f"{_EXT_ROOT}/spread")
+_lab = ext_sample_lab_fn(ext_sample, common_ext, spark=spark, write_path=f"{_M}/sample_lab")
+_lab = ext_sample_lab_spread_fn(_lab, _spread, spark=spark, write_path=f"{_M}/sample_lab_spread")
+ext_comp_labels = ext_comp_labels_fn(_lab, spark=spark, write_path=f"{_M}/comp_labels")
+_node_src = ext_node_src_fn(ext_links, spark=spark, write_path=f"{_M}/node_src")
+_node_tok = ext_node_tok_fn(ext_sample, _node_src, spark=spark, write_path=f"{_M}/node_tok")
+_tok_counts = ext_tok_counts_fn(_node_tok, ext_links, spark=spark, write_path=f"{_M}/tok_counts")
+_tok_map = ext_tok_map_fn(_tok_counts, spark=spark, write_path=f"{_M}/tok_map")
+_comps = ext_comps_fn(ext_sample, spark=spark, write_path=f"{_M}/comps")
+_comp_tok = ext_comp_tok_fn(_comps, _tok_map, spark=spark, write_path=f"{_M}/comp_tok")
+ext_tokens = ext_tokens_fn(_comp_tok, ext_comp_labels, spark=spark, write_path=f"{_M}/tokens")
 ext_scores = ext_scores_fn(ext_tokens, spark=spark, write_path=f"{EXT_MODEL_PATH}/states_scores")
 print(f"states model ({MODEL_PATH}): {len(vocab)} tokens + log2 size")
 
