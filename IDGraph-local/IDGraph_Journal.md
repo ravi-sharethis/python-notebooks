@@ -1194,6 +1194,52 @@ The 32/10 (IDGraph4) giant had 2,326.6M linked nodes. 697M of them are still in 
 
 **Reading.** The keys that held the bigger giant together were large keys with many nodes of one type, and for tapad many HEMs. That supports the same-type and HEM rules below. The liid multi-key nodes are concentrated in what is left, which supports the liid node rule.
 
+### The stats behind the four kept rules (giant diagnostic sections 3-4, run of 2026-12-21)
+
+Each row: keys (or nodes) with that count, as % of the source's keys in the giant and in the rest, and the share of those keys that are in the giant. A rule is where that share climbs well above the source's baseline (share of all its keys in the giant: id5 13.8%, tapad 23.9%, liid 58.4%).
+
+**HEM < 4 per key** (tapad only; id5 keys have no HEMs, liid keys at most 1)
+
+| tapad HEMs in key | % of giant keys | % of rest keys | % of these keys in giant |
+|---|---|---|---|
+| 0 | 35.6 | 49.2 | 18.5 |
+| 1 | 19.8 | 17.1 | 26.7 |
+| 2 | 16.1 | 13.6 | 27.1 |
+| 3 | 12.1 | 9.2 | 29.2 |
+| 4-8 | 16.2 | 10.7 | 32.3 |
+| 9+ | 0.2 | 0.1 | 33.9 |
+
+**ST < 2 per key**
+
+| ST in key | tapad: % giant keys | tapad: % rest | tapad: % in giant | liid: % giant keys | liid: % rest | liid: % in giant |
+|---|---|---|---|---|---|---|
+| 0 | 78.7 | 92.8 | 21.1 | 62.1 | 64.3 | 57.5 |
+| 1 | 18.6 | 6.5 | 47.4 | 26.0 | 27.3 | 57.2 |
+| 2 | 2.5 | 0.6 | 55.5 | 7.7 | 5.7 | 65.5 |
+| 3 | 0.3 | 0.1 | 57.9 | 2.7 | 1.6 | 70.2 |
+| 4+ | 0.0 | 0.0 | 49.7 | 1.5 | 1.0 | 67.7 |
+
+**id5 key: TTD < 2** (for liid, 2+ TTD is normal: 92% of its giant keys and 87% of the rest)
+
+| id5 TTD in key | % of giant keys | % of rest keys | % of these keys in giant |
+|---|---|---|---|
+| 0 | 24.5 | 79.9 | 4.7 |
+| 1 | 50.0 | 14.9 | 35.0 |
+| 2 | 16.7 | 3.6 | 42.9 |
+| 3 | 5.3 | 1.0 | 46.8 |
+| 4+ | 3.5 | 0.7 | 45.7 |
+
+**liid node in < 2 keys** (id5 and tapad nodes are always in exactly 1 key of their source)
+
+| liid keys per node | giant nodes (M) | % of giant's liid nodes | rest nodes (M) | % of rest's liid nodes |
+|---|---|---|---|---|
+| 1 | 203.4 | 73.1 | 148.1 | 84.7 |
+| 2 | 62.7 | 22.5 | 24.1 | 13.8 |
+| 3 | 12.1 | 4.4 | 2.6 | 1.5 |
+| 4+ | 0.01 | 0.0 | 0.0 | 0.0 |
+
+Then the cost table (each condition alone; below) kept these four and dropped the rest.
+
 ### Rules for the combined run (agreed 2026-12-11)
 
 Each rule drops links: a dropped key no longer joins its nodes. A node becomes a singleton only if all its links are dropped. All rules are applied together in **one** connected-components run on the giant (`RULES = {"all rules": ...}`, conditions in `CONDITIONS`).
@@ -1563,3 +1609,194 @@ A worker's graph (`s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids
   - The fully mapped ones (315 judged) are off too: mixed 3.4% predicted vs 32.4% actual.
 - **Not run vs IDGraph5_targeted:** it wouldn't change the read.
 - **Deck:** slide 13, "A graph built elsewhere".
+
+## 21. Next idea: a tiered build that combines link weights and the giant rules (discussed 2026-12-30, not built)
+
+**Three levels of quality.** Each signal we have judges one of three things:
+
+| Level | What is judged | Signals | Learned from | Used by |
+|---|---|---|---|---|
+| Key (user) | a source's person ID as a whole | HEM < 4, ST < 2 per key; id5 key TTD < 2 | structure (giant diagnostic, section 18) | current targeted build: a failing key loses every membership |
+| Link | one pair sharing a key | link-class weight: sources x node-type pair (x key band) | Affinity pairs (IDGraph_Edge_Labels, slide 15) | tiered build: the order links are added |
+| Node | one node | keys per source (the liid hub rule: in 2+ liid keys), its rank among same-type nodes in a key (trim to top 3), sources it appears in | structure | tiered build: fallback when a link has no weight or a weak one |
+
+- **Current approach = key quality.** The targeted rules judge the key: fail one and the whole key goes. The one exception, the liid rule, already judges the node.
+- **Next approach = link quality, then node quality.** A link with a weight is placed by its weight. Where the link has none (it touches TTD, ID5_UID or ST, ~3/4 of links) or a weak one, its two nodes are judged instead. Key quality only demotes: a failing key's links go to the last tier instead of being dropped.
+- **Why combine.** Weights judge links but are blind to TTD, ID5_UID and ST; the structural checks see hubs and bridges (TTD and ST included) but were all-or-nothing.
+
+**The build.** Start with every node alone; add links in tiers, strongest first. Each tier runs in passes on the previous pass's components:
+1. Candidates = component pairs that a link of this tier joins (lone nodes are components of 1, so they can join in any tier).
+2. Each candidate merge is checked on its own: merged size <= a cap, and the states model's P(one person) = P(exact) + P(fragmented) on the merged component >= a floor. No graph-wide metric enters a decision.
+3. A component takes at most its best accepted merge per pass; others are re-scored next pass on the updated components (if AC takes E, the next candidate is ACE + B, not AC + B).
+4. Repeat until a pass accepts nothing, then the next tier.
+
+| Tier | Links | Judged by |
+|---|---|---|
+| 1 | given by 2+ sources (74.6%) | link |
+| 2 | single source rated >= 60%: tapad HEM-HEM, liid HEM-IDFA, tapad IDFA-IDFA | link |
+| 3 | rated 50-60%: liid AAID-HEM | link |
+| 4 | unrated (touching TTD / ID5_UID / ST), both nodes pass the node checks (not a liid hub; within the top 3 of its type in the key) | node |
+| 5 | rated < 50% (tapad AAID-IDFA); unrated with a node that fails a node check; any link in a key that fails a key rule | link / node / key |
+
+- **Rules demote, not drop.** A failing key's links go to tier 5, so they can still join two small pieces but can't feed a big component. The HEM rule becomes a node check: in a key with 4+ HEMs, the 3 strongest HEMs keep their place, the rest drop to tier 5.
+- **Key rules become node checks.** Rank nodes of one type within a key and keep the top k: HEM top 3, ST top 1, id5 TTD top 1. That covers all three key rules, so key rules are no longer needed once node checks exist. Rank without Affinity: more sources first, then fewer keys in this source, then node_id. The ranking is the weakest part; check it with labels afterwards (labels check it, never set it).
+- **Ties at the cut (agreed 2026-12-30): break by a hash of node_id, keep exactly k.** Most HEMs are in 1 source and 1 key, so ties will be common. Example: h1 (3 sources), h2 (2), h3, h4 (1 source, 1 key each), h5 (1 source, 4 keys): keep h1, h2 and whichever of h3/h4 has the lower hash; the other and h5 go to tier 5. The rule's job is to cap how many HEMs a key brings into tiers 1-4, not to pick the best ones; with no evidence between tied nodes, a neutral pick is honest, and the loser is not dropped (it returns in tier 5 under the cap, floor and partial-merge greedy). Rejected: keep all tied (4+ HEMs, breaks the rule) and keep only clear winners (with mostly ties it falls back to the old key rule, keeping 0). Hash, not raw node_id, so the order doesn't follow any ID structure.
+- **Not the ladder.** The ladder (section 15) added a whole class graph-wide per rung and kept every merge; V2 kept quality but only 30% of components. Here the same link can be accepted in one place and refused in another.
+- **Subsumes** link-class rules outside the giant, reattaching lone nodes (lone nodes join in later tiers through their own links) and a large-component rule (the cap). Per-source caps become tier placement by key band.
+- **Affinity:** weights and the states model are learned on labels; the build only looks up a link's class and scores a component's own features. Affinity never adds or keeps a specific link.
+- **Cost:** a few passes per tier, each one Spark job over the tier's cross-component links (not all component pairs). Greedy, so order matters; strongest first.
+
+**Open.**
+- Where unrated links go (tier 4 vs 5): test both with the graph eval.
+- The per-merge score is weak (AUC ~0.65, mostly size), so the floor may act like a size cap; a better merge score is part of the work.
+- Cap and floor values: sweep on the 15% sample first.
+
+**How one link is applied (worked example, cap 20, floor 0.5).**
+
+*The unit is a type group, not a pair.* A key's nodes of one type form a type group (tapad key K with 3 HEMs and 2 TTDs has groups K-HEM and K-TTD). A link is one group alone (HEM-HEM inside K) or two groups of one key together (K-HEM with K-TTD). A key has at most 6 types, so at most 21 links, whatever its size; no nC2.
+
+*Input.* Tapad key K: h1, h2, h3, h4 (HEM), t1, t2 (TTD). The old rule (HEM < 4) dropped all of K. The node check keeps the 3 strongest HEMs; h4 ranks 4th and fails. Components after tier 3 (each node is in exactly one; table node_id -> component):
+
+| node | component (size) | how it got there |
+|---|---|---|
+| h1, h2, h3 | A (6) | K-HEM joined in tier 2 (tapad HEM-HEM) |
+| t1 | C (4) | other keys' links |
+| t2 | D (1) | alone so far |
+| h4 | E (2) | other keys only; held out of K |
+
+*Tier 4, link K-HEM with K-TTD (passing nodes only).*
+1. Members of the link: h1, h2, h3, t1, t2.
+2. Join each member on node_id to node -> component: h1 A, h2 A, h3 A, t1 C, t2 D.
+3. Group by (key, link) and take the distinct components: {A, C, D}. This set is the candidate.
+4. Check the candidate: size 6 + 4 + 1 = 11 <= 20, P(one person) 0.58 >= 0.5, so A, C, D become one component ACD (11).
+
+Why the whole set merges: the link says all of h1..t2 are the same person, so everything they sit in joins. Through pairs: h1-t1 connects A to C, h1-t2 connects A to D, so C and D connect through A. A-C and A-D are not existing connections; they are what K's pairs would add. All 6 pairs give the same set, so the build never lists pairs.
+
+*Tier 5, h4's membership in K comes back.* h4 is in E, the rest of K is in ACD: candidate {ACD, E}, size 13, P 0.44 < 0.5, refused. h4 stays in E. K adds 5 of its 6 nodes (old rule: 0; no rule: 6).
+
+*Partial merge (agreed 2026-12-30).* When a candidate fails the cap or the floor, accept the largest piece that passes instead of nothing ("trim, don't drop" applied to merges). Example: A (12) holds h1-h3, C (9) holds t1, D (1) holds t2; {A, C, D} = 22 > 20.
+- What can merge: the link's pairs at component level give A-C (h1-t1, h2-t1, h3-t1) and A-D (h1-t2, h2-t2, h3-t2). No C-D: TTD-TTD in K is a different link. A partial merge must be connected in this picture: {A, C} 21 fails the cap, {C, D} is not connected, {A, D} 13 is allowed.
+- At node level, accepting {A, D} = accepting the pairs to t2 but not t1: t1 is left out of K's link. Like the HEM trim, but the cap decides who is left out, not the rank.
+- Greedy: anchor = the component holding the most of the link's members (A, 3). Then try the others, most members first then smallest size; add one if it connects to what is in, the merged size stays <= cap and P >= floor; on a failure skip it and keep going (a later small one can still join). Example: try C -> 21 > cap, skip; try D -> 13, P 0.55, accept. Result {A, D}; C stays out, and next pass AD + C = 22 is still refused.
+- Applies to the floor too: a candidate that passes the cap but fails the floor gets the same greedy.
+- Spark: only failing candidates need it; each touches a few components, so the greedy runs per candidate in a grouped pandas function, scoring each step from summed counts.
+
+**Outputs per tier.** Write node_id -> component after each tier to `{OUT}/tiered/tier_{t}/components`, and a log of every candidate (key, link, components, merged size, P, accepted / refused by cap / refused by floor). Then the graph eval can run on any tier, and refusals can be traced to the cap or the floor.
+
+**Tie counts (code 2026-12-30, not run).** IDGraph_Giant_Diagnostic section 7 ranks the nodes each rule trims (HEMs; ST; TTD in id5 keys) and, at every k in TIE_KS = 1-5, over keys with more than k such nodes: % where the k-th and (k+1)-th tie (the hash picks), % all tied, % with no clear winner, average clear winners, average nodes sent to tier 5; giant vs rest. If ties dominate at the rules' k (HEM 3, ST 1, TTD 1), the ranking needs another signal before the build.
+
+**Ready to build? Agreed so far:** tiers 1-5 and what judges each; type groups as the unit (no pairs); candidate = distinct components a link touches; cap + floor per merge; one merge per component per pass; partial merge by the greedy; node checks with top-k rank and hash tie-break; outputs per tier. **Still missing:**
+1. **Tier 1 as a unit.** A link given by 2+ sources is not inside one key, so the type-group unit doesn't cover it. Proposed: for each node, its keys in different sources; group by (key in source 1, key in source 2): 2+ shared nodes = a tier-1 link over those nodes. No pairs.
+2. **The full class -> tier map.** Every (source, type pair) needs a tier, including classes not on slide 15 (e.g. tapad HEM-IDFA, id5 ID5_UID-TTD). Take it from the full IDGraph_Edge_Labels table; an unrated class goes to tier 4.
+3. **Scoring a candidate the way the model was trained.** The states model read tokens from eval components (links counted with nC2 within a key). A merged candidate must get the same tokens: sum of its parts plus the new link's. Write and toy-check that function before anything else.
+4. **Order within a pass.** Trim first (partial merge), then resolve conflicts (each component keeps its best trimmed candidate), ties by smaller component id. Plus a pass limit per tier.
+5. **The sample for the cap/floor sweep.** Sample IDGraph5 components by hash: they are closed under every link the tiered build can use, so the sample builds the same as the full graph would.
+6. **What counts as better.** Against IDGraph5_targeted_giant: expected exact (count), % mixed, lone nodes, largest component, judged per tier by the graph eval.
+7. **The ranking itself.** Decided 2026-12-30: build with the hash tie-break (option a) now. **Revisit when the tie counts (section 7) are in:** if ties dominate at the rules' k, add a ranking signal before trusting the trim.
+8. **The notebook.** IDGraph_Build_Tiered: node checks once, then per tier candidates -> trim -> resolve -> connected components, all staged; writes tier_{t}/components and the candidate log.
+
+Items 1, 3, 4, 5 and 6 accepted as proposed (2026-12-30). The notebook opens with a plain-language cell that walks through the process with the worked examples above (lookup -> candidate -> check, tier 5 return, partial merge, top-k with ties), so it reads on its own without the journal.
+
+**Rate sources disagree (found 2026-12-30, blocks item 2).** Three tables give a same-person rate per link class, and they put classes in different tiers:
+
+| class | IDGraph_Edge_Labels (tune, key 2-4 / 5-8 / 9-16) | graph eval on IDGraph5 (k2 / 3-4 / 5-8 / 9+) | slide 16 (notebook A, journal 15) |
+|---|---|---|---|
+| tapad HEM-HEM | 77 / 72 / 66 | 66 / 66 / 61 / 55 | 67 |
+| tapad IDFA-IDFA | 31 / 34 / 40 | 43 / 44 / 48 / 54 | 62 |
+| tapad HEM-IDFA | 51 / 44 / 36 | 47 / 44 / 39 / 31 | - |
+| tapad AAID-HEM | 52 / 45 / 39 | 50 / 47 / 40 / 32 | - |
+| tapad AAID-IDFA | 20 / 21 / 22 | 21 / 38 / 31 / 27 | 36 |
+| liid HEM-IDFA | 66 / 63 / 62 | - / 56 / 55 / 56 | ~62 |
+| liid AAID-HEM | 57 / 54 / 53 | - / 49 / 45 / 47 | ~53 |
+| 2+ sources | 60-75 by type pair | 61-84 | 74.6 |
+
+Differences: both use the 20261008 crosswalk. Edge_Labels scores pairs on the source keys in build_output (no graph needed) and counts "different" only for a strong disagree (both persons have 2+ crosswalk IDs); the graph eval scores pairs inside a built graph's sampled components and counts any different person.
+
+**Rate source: IDGraph_Edge_Labels, not the graph eval (2026-12-30).** The graph eval needs a built graph, so using it would make every tiered build depend on an earlier build and its eval (circular). Edge_Labels needs only build_output and the crosswalk, the same inputs as the tiered build. Rerun it only when either changes. Its size buckets regroup into the eval's bands (k2 / 3-4 / 5-8 / 9-16, at the 16 cap); its corroboration table gives the 2+ source rate for tier 1.
+
+**First try: no model in the build, Edge_Labels class rates, no size bands (decided 2026-12-30).**
+- The weights slide is not Edge_Labels without bands: its tapad numbers (HEM-HEM 67, IDFA-IDFA 62, AAID-IDFA 36, 2+ sources 74.6) are notebook A pair rates inside IDGraph5's sampled components (journal 15), which need a built graph; only its liid numbers are Edge_Labels. The build uses Edge_Labels only: graph-free.
+- Rate = agree / (agree + strong disagree), tune split, keys of 2-16 nodes (the build cap), one rate per source x type pair (no size bands).
+- Cuts: tier 2 >= 60, tier 3 50-60, tier 4 40-50 together with unrated, tier 5 < 40.
+
+| tier | classes (Edge_Labels same-person %, labelled pairs) |
+|---|---|
+| 1 | given by liid and tapad: 70.2 overall (AAID-HEM 59.9 to IDFA-IDFA 74.9; all sizes) |
+| 2 | tapad HEM-HEM 68.7 (11.7M), liid HEM-IDFA 61.8 (0.44M) |
+| 3 | liid AAID-HEM 52.9 (0.56M) |
+| 4 | tapad AAID-HEM 40.5 (5.0M); every unrated class (touches TTD, ID5_UID or ST) whose nodes pass the node checks |
+| 5 | liid AAID-AAID 39.3, tapad IDFA-IDFA 38.8, tapad HEM-IDFA 38.6, liid IDFA-IDFA 37.1, tapad AAID-AAID 30.8, liid AAID-IDFA 23.1, tapad AAID-IDFA 22.1; plus nodes that fail a node check |
+
+- The per-merge check is the size cap only. The states model is dropped from the build for now: it was trained on a graph eval of IDGraph5, so using it makes a build depend on an earlier build (circular). Partial merge runs on cap failures only.
+- **Revisit (1) the model:** freeze the IDGraph5-trained states model as a fixed input and add the P(one person) floor back; or score a candidate from the Edge_Labels rates of its link. Compare against the cap-only first try.
+- **Revisit (2) size bands:** rates fall with key size (tapad HEM-IDFA 54% at 2 nodes, 36% at 9-16; tapad HEM-HEM 77 -> 66), so small-key links of some classes belong a tier higher. Bands = the eval's k2 / 3-4 / 5-8 / 9-16, from the same Edge_Labels table.
+- **Revisit (3) the measure:** agree / (agree + any different) is 3-7 points lower for HEM classes; it would move liid AAID-HEM (48) to tier 4.
+- The notebook carries these three as comments at the config and in its opening cell.
+
+**First step (superseded 2026-12-30):** trim-to-top-3 on the giant alone. The tiered build below includes the trim, so it goes straight to IDGraph_Build_Tiered on the 15% sample.
+
+**Deck:** slide 17 (next steps), 18 (how one link is applied), 19 (the process as agreed).
+
+### 21a. The tiered build, as agreed (2026-12-30; supersedes the notes above where they differ)
+
+**In one line.** Start with every node alone; add links in six tiers, strongest first; a merge happens only if the merged component stays under a total cap and, for weaker tiers, the pieces it adds are small; when a merge breaks a limit, take the part that fits.
+
+**Words.**
+- *Key*: one source's person ID (id5 `individual_id5`, tapad `individual_id_tapad`, liid `liid`); its nodes are its members.
+- *Type group*: a key's nodes of one type (tapad key K's HEMs = K-HEM).
+- *Link*: one type group alone (HEM-HEM inside K) or two type groups of one key (K-HEM with K-TTD); its class = source(s) x type pair. A two-source link is the nodes two keys of different sources share, split into type groups the same way; its class is e.g. liid+tapad HEM-IDFA.
+- *Candidate*: the distinct components a link's nodes sit in, at the start of a pass.
+- *Anchor*: the candidate's component holding the most of the link's nodes; *added pieces* = the others.
+
+**Steps.**
+1. *Memberships.* Every (source, key, node, type) with keys of 2-16 nodes, as IDGraph5 (16/6) is built; nodes in no such key stay alone, as in every build.
+2. *Node checks, once.* (a) Rank: in each key, nodes of a ruled type are ranked by sources they appear in (more first), then keys in this source (fewer first), then xxhash64(node_id); keep the top k (HEM 3, ST 1, TTD in id5 keys 1). (b) liid hub: a node in 2+ liid keys fails in all its liid keys. A failing (key, node) leaves its key's single-source links and returns in tier 6. Two-source links ignore node checks (revisit 6).
+3. *Links, once.* Two-source links: pairs of keys from different sources sharing 2+ nodes, split by type group. Single-source links: type groups of passing nodes. Every link is placed by its class (table below). Tier 6 adds each key whole (every link still unused).
+4. *Per tier, passes on the current components* (tier t starts from tier t-1's output):
+   a. Candidates: join each link's nodes to node -> component, take the distinct components; drop links whose nodes are already in one component.
+   b. Check: merged size <= TOTAL_CAP, and every added piece <= ADD_LIMIT[t].
+   c. Partial merge, only for candidates that fail: start from the anchor, try the added pieces most link nodes first then smallest, keep one if it is connected through the link and still passes (b); skip a failure and go on.
+   d. Conflicts: a component takes at most one merge per pass, its best candidate (higher class rate, then more sources per node: the mean over the link's nodes of the sources each appears in, then smaller merged size, then smaller candidate id); a candidate goes ahead only if it is the best for every component it touches.
+   e. Connected components on the accepted merges -> new node -> component.
+   f. Repeat until a pass accepts nothing or MAX_PASSES; then the next tier.
+5. *Outputs.* Per tier: `tier_{t}/components` (node_id -> component), `tier_{t}/candidates` (link, components, merged size, accepted / partial / refused by cap / refused by add-limit) and a summary (components by size, largest, lone nodes, merges by reason).
+6. *Judge.* Graph eval on each tier and on the final graph vs IDGraph5_targeted_giant (the eval's states model is used to compare graphs, never inside the build).
+
+**Tiers** (rates: IDGraph_Edge_Labels, strong measure, keys of 2-16 nodes). Every class is placed by its own rate, two-source classes included (agreed 2026-12-30: "two sources agree" alone is not always stronger, liid+tapad AAID-HEM is 59.9% vs tapad HEM-HEM 68.7%). Two-source links that can't be rated get their own tier, above single-source unrated links (agreement is evidence) but below every rated class (no rate).
+
+| tier | rule | links (same person %) | added-piece limit (start, to sweep) |
+|---|---|---|---|
+| 1 | rated >= 70 | liid+tapad IDFA-IDFA 74.9, AAID-AAID 72.8, HEM-IDFA 70.3 | none |
+| 2 | rated 60-70 | tapad HEM-HEM 68.7, liid HEM-IDFA 61.8, liid+tapad AAID-IDFA 61.0 | none |
+| 3 | rated 50-60 | liid+tapad AAID-HEM 59.9, liid AAID-HEM 52.9 | 10 |
+| 4 | two sources, unrated | id5+tapad, id5+liid (id5 has no labels); liid+tapad touching TTD / ID5_UID / ST | 3 |
+| 5 | rated 40-50; single source unrated | tapad AAID-HEM 40.5; single-source links touching TTD / ID5_UID / ST (nodes pass the checks) | 3 |
+| 6 | rated < 40; failing nodes | liid AAID-AAID 39.3, tapad IDFA-IDFA 38.8, tapad HEM-IDFA 38.6, liid IDFA-IDFA 37.1, tapad AAID-AAID 30.8, liid AAID-IDFA 23.1, tapad AAID-IDFA 22.1; each key whole | 1 |
+
+TOTAL_CAP: start 100 for every tier, sweep {50, 100, 500} on the 15% sample (IDGraph5_targeted_giant's largest component is 865). MAX_PASSES: 20 per tier.
+
+**Node source count vs two-source links.** The rank's first signal (sources a node appears in) is a node-level echo of the same idea, but not the same thing: a node in two sources may be linked to different nodes in each, so none of its links are two-source. It only decides which nodes survive a top-k trim; tiers come from links. Adopted 2026-12-30 for conflicts: within a tier, after the class rate, a candidate whose link's nodes appear in more sources (mean over its nodes) wins.
+
+**Every value and where it comes from.**
+
+| value | source / method |
+|---|---|
+| memberships, keys 2-16 | IDGraph_Build output `IDGraph5/build_output/{via}_filtered_base` + `{via}_fanout` (n_distinct 2..16), denylist as in the build |
+| class rates (tiers 2-5) | IDGraph_Edge_Labels, `IDGraph5/edge_labels/agreement_by_via_type_pair_size` (copy: `results/idgraph_edge_labels_by_via_type_pair_size_tune.csv`): tune split, size_order <= 16, sum n_agree / (n_agree + n_strong_disagree) per via_type x type_pair. Strong disagree = both Affinity persons have 2+ crosswalk IDs. Crosswalk 20261008 |
+| two-source class rates | IDGraph_Edge_Labels, `agreement_by_corroboration` (copy: `results/idgraph_edge_labels_corroboration_tune.csv`): via_set liid+tapad per type_pair, same formula, all sizes |
+| cuts 70 / 60 / 50 / 40 | 60 and 50 from the ladder (journal 15); 70 splits the best two-source classes from tier 2; 40 so 40-50% classes sit with single-source unrated links, above the weakest |
+| top-k (HEM 3, ST 1, id5 TTD 1) and the liid hub | the targeted rules, IDGraph_Giant_Diagnostic (journal 18 tables and cost test), as node checks |
+| rank signals | computed in the build from memberships: sources per node, keys per node in the source |
+| tie-break | xxhash64(node_id); tie counts: Giant_Diagnostic section 7 (pending) |
+| TOTAL_CAP, ADD_LIMIT, MAX_PASSES | starting values chosen here, swept on the sample |
+| sample | IDGraph5 components, pmod(xxhash64("sample", component), 100) < 15 as the graph eval: closed under every link the build uses |
+
+**Revisit (each also a comment in the notebook).**
+1. *Model:* add a P(one person) floor from a frozen IDGraph5 states model, or score candidates by their link rate; compare with cap-only.
+2. *Size bands:* rates fall with key size (tapad HEM-IDFA 54% at 2 nodes, 36% at 9-16); band rates may lift small-key links a tier.
+3. *Measure:* agree / (agree + any different) is 3-7 points lower for HEM classes.
+4. *Ties:* if Giant_Diagnostic section 7 shows ties dominate at the rules' k, add a ranking signal.
+5. *Unrated two-source links (tier 4):* placed on agreement alone; if their components come out worse than tier 5's, move them down.
+6. *Two-source links and node checks:* they ignore node checks (two sources outweigh a structural flag); check the hubs they let through.
+
+**Deck:** slides 17-19.

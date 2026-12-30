@@ -18,6 +18,9 @@
 # MAGIC 5. **Compare with the 32/10 giant** (if OLD_RESULT_PATH is set): 16/6 keeps a subset of 32/10's links, so
 # MAGIC    the 16/6 giant sits inside the 32/10 giant. Split the 32/10 giant into the core still in the 16/6 giant and
 # MAGIC    the part that fell off; their keys (at the 32 cap: core only / fell off only / spanning both) and hubs.
+# MAGIC 6. **Ties at the cut** (TIE_CUTS): each key rule as a node check keeps the top k nodes of its type in the key,
+# MAGIC    ranked by sources the node is in (more first), then its keys in this source (fewer first). How often the
+# MAGIC    k-th and (k+1)-th nodes tie, so the pick falls to the hash tie-break (journal section 21).
 # MAGIC
 # MAGIC Rule "as built" must give back the giant exactly (check). Affinity is not used here.
 # MAGIC
@@ -127,6 +130,14 @@ RULE_SETS = {
 RULES = {n: functools.reduce(lambda a, b: a & b, [CONDITIONS[c] for c in cs]) for n, cs in RULE_SETS.items()}
 # Section 5b looks inside the pieces this rule set breaks the giant into ("" skips it). Must be in RULE_SETS.
 INSPECT_RULE = "targeted"
+# Section 7: each key rule as a node check keeps the top k nodes of the type in the key; rule -> (which memberships
+# it ranks, the rule's own k). {} skips section 7. Ties are tabulated at every k in TIE_KS.
+TIE_CUTS = {
+    "HEM < 4 per key": (F.col("type").startswith("HEM_"), 3),
+    "ST < 2 per key": (F.col("type") == "ST", 1),
+    "id5 key: TTD < 2": ((F.col("source") == "id5") & (F.col("type") == "TTD"), 1),
+}
+TIE_KS = [1, 2, 3, 4, 5]
 
 _inputs = [RESULT_PATH] + ([OLD_RESULT_PATH] if OLD_RESULT_PATH else []) + LABEL_PATHS + [f"{BUILD_OUTPUT_PATH}/{v}_{t}" for v, _ in VIA_KEY_COLS for t in ("filtered_base", "fanout")]
 _missing = [p for p in _inputs if not _path_exists(p)]
@@ -845,6 +856,66 @@ if OLD_RESULT_PATH:
 
 # COMMAND ----------
 
+# MAGIC %md ## 7. Ties at the cut: how often the top-k pick of a node check is a coin toss
+# MAGIC Per key rule in TIE_CUTS, every key with 2+ nodes of the type. Rank score per node: sources it links in (more
+# MAGIC first), then its keys in this source (fewer first). At each k in TIE_KS, over keys with more than k such nodes
+# MAGIC (the keys a top-k check would trim): does the k-th node tie with the (k+1)-th (the hash picks who stays), do all
+# MAGIC its nodes tie, and how many win outright (what "keep only clear winners" would keep). rule_k marks the rule's k.
+
+# COMMAND ----------
+
+_TIE_TAG = hashlib.md5("|".join(TIE_CUTS).encode()).hexdigest()[:8]
+
+
+@stage_dataframe(write_format="parquet")
+def node_sources_fn(nodes_df, spark=None, write_path=None):
+    # Per node: sources it links in (1-3), the first ranking signal.
+    n_src = functools.reduce(lambda a, b: a + b, [(F.col(f"keys_{v}") > 0).cast("int") for v, _ in VIA_KEY_COLS])
+    return nodes_df.select("node_id", n_src.alias("n_sources"))
+
+
+@stage_dataframe(write_format="parquet")
+def tie_members_fn(memb_df, node_sources, spark=None, write_path=None):
+    # The memberships each rule ranks, tagged with the rule, plus the node's sources.
+    rule = None
+    for n, (cond, _) in TIE_CUTS.items():
+        rule = F.when(cond, F.lit(n)) if rule is None else rule.when(cond, F.lit(n))
+    m = memb_df.select("source", "key", "node_id", "type", "node_keys", "giant").withColumn("rule", rule)
+    return m.filter(F.col("rule").isNotNull()).drop("type").join(node_sources, on="node_id")
+
+
+@stage_dataframe(write_format="parquet")
+def tie_keys_fn(members_df, spark=None, write_path=None):
+    # One row per key with 2+ nodes the rule ranks. s = rank scores, best first; keys per node are far below 1M,
+    # so sources x 1M - keys orders by sources, then fewer keys.
+    score = F.col("n_sources").cast("long") * 1_000_000 - F.col("node_keys")
+    g = members_df.groupBy("rule", "source", "key").agg(
+        F.count("*").cast("int").alias("n"), F.max(F.col("giant").cast("int")).cast("boolean").alias("giant"),
+        F.sort_array(F.collect_list(score), asc=False).alias("s"))
+    return g.filter(F.col("n") >= 2)
+
+
+if TIE_CUTS:
+    _node_src = node_sources_fn(nodes, spark=spark, write_path=f"{OUT_PATH}/node_sources")
+    _tie_m = tie_members_fn(memberships, _node_src, spark=spark, write_path=f"{OUT_PATH}/ties/members_{_TIE_TAG}")
+    tie_keys = tie_keys_fn(_tie_m, spark=spark, write_path=f"{OUT_PATH}/ties/key_scores_{_TIE_TAG}")
+    _rule_k = functools.reduce(lambda a, b: a.when(*b), [(F.col("rule") == n, F.lit(kk)) for n, (_, kk) in TIE_CUTS.items()],
+                               F.when(F.lit(False), F.lit(0)))
+    # One row per (key, k) where the key has more than k nodes: the keys a top-k check trims.
+    _tk = tie_keys.withColumn("k", F.explode(F.array(*[F.lit(k) for k in TIE_KS]))).filter(F.col("n") > F.col("k"))
+    ties_table = _tk.groupBy("rule", "source", "giant", "k").agg(
+        (F.first(_rule_k) == F.col("k")).alias("rule_k"),
+        F.count("*").alias("keys_trimmed"),
+        (100 * F.avg(F.expr("element_at(s, k) = element_at(s, k + 1)").cast("int"))).alias("pct_tie_at_cut"),
+        (100 * F.avg(F.expr("element_at(s, 1) = element_at(s, n)").cast("int"))).alias("pct_all_tied"),
+        (100 * F.avg(F.expr("size(filter(s, x -> x > element_at(s, k + 1))) = 0").cast("int"))).alias("pct_no_clear_winner"),
+        F.avg(F.expr("size(filter(s, x -> x > element_at(s, k + 1)))")).alias("avg_clear_winners"),
+        F.avg(F.col("n") - F.col("k")).alias("avg_to_tier5"),
+    ).toPandas().sort_values(["rule", "source", "giant", "k"], ascending=[True, True, False, True])
+    _show(ties_table.round(1), f"ties at the cut by k ({TIE_KS}), giant vs rest; rule_k = the rule's own k")
+
+# COMMAND ----------
+
 # MAGIC %md ## Full tables as CSV
 
 # COMMAND ----------
@@ -854,7 +925,8 @@ _csv = ([("giant_types", _types)] + ([("rule_costs", rule_costs)] if _COST else 
         + [("node_keys", _dt), ("hubs", _hubs), ("rules", rules_table)]
         + ([(f"profile_{_slug(INSPECT_RULE)}", _prof)] if INSPECT_RULE else [])
         + ([(f"states_{_slug(INSPECT_RULE)}", piece_states_table)] if INSPECT_RULE and LABEL_PATHS else [])
-        + ([(f"purity_{_slug(INSPECT_RULE)}", piece_purity)] if "piece_purity" in globals() else []))
+        + ([(f"purity_{_slug(INSPECT_RULE)}", piece_purity)] if "piece_purity" in globals() else [])
+        + ([("ties", ties_table)] if TIE_CUTS else []))
 if OLD_RESULT_PATH:
     _csv += [("old_giant_types", _ot_out.reset_index()), ("old_giant_node_keys", _od)]
 for _name, _df in _csv:
