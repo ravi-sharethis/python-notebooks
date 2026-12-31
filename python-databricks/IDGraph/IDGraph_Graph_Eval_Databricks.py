@@ -29,6 +29,12 @@
 # MAGIC provided.
 # MAGIC
 # MAGIC Writes under `IDGraph_eval/<GRAPH_NAME>/sample<pct>/`.
+# MAGIC
+# MAGIC **Scoped graphs** (GRAPHS entries with a node scope, e.g. a sample build of IDGraph_Build_Tiered): every graph is
+# MAGIC first cut to the scope's nodes, before labels, spread and sampling, so graphs built on a sample are judged on the
+# MAGIC same nodes. The scope is whole IDGraph5 components, and every graph here only splits IDGraph5's components, so
+# MAGIC no component is cut. Counts then describe the scope, not the full graph: run with SAMPLE_PCT = 100 (the build
+# MAGIC wrote pairs for every component) and read the "full-graph" scale as "whole scope".
 
 # COMMAND ----------
 
@@ -53,7 +59,7 @@ import sys
 sys.path.append(os.path.abspath(".."))
 
 from pyspark.sql import functions as F
-from staging_df import _path_exists, stage_dataframe
+from staging_df import _path_exists, check_if_dataframe_exists, stage_dataframe
 
 # COMMAND ----------
 
@@ -87,16 +93,30 @@ _R = "s3://data-science-research/ravi"
 # "all" for IDGraph5_targeted, "giant" for IDGraph5_targeted_giant. Without KEY_BAND, the first runs' pairs (IDGraph5's
 # from the retired ladder notebook).
 _P = "eval_pairs_kb" if KEY_BAND else "eval_pairs"
+# Tiered builds (IDGraph_Build_Tiered_Databricks.py): its RUN_TAG, i.e. the cap / limits / passes setting to judge.
+dbutils.widgets.text("TIERED_RUN", "cap100_limx-x-10-3-3-1_p30")
+TIERED_RUN = dbutils.widgets.get("TIERED_RUN").strip()
+_TS = f"{_R}/IDGraph5_tiered_sample15g"  # the tiered sample build: 15% of IDGraph5 components + the giant
+# name -> (result, pairs root, node scope or None). Scoped entries judge a graph on the scope's nodes only.
 GRAPHS = {
     "IDGraph5": (f"{_R}/IDGraph5/cc_output/result",
                  f"{_R}/IDGraph5_eval/{_P}/sample{SAMPLE_PCT}" if KEY_BAND
-                 else f"{_R}/IDGraph5_ladder/sample{SAMPLE_PCT}"),
+                 else f"{_R}/IDGraph5_ladder/sample{SAMPLE_PCT}", None),
     "IDGraph5_targeted": (f"{_R}/IDGraph5_targeted/cc_output/result",
-                          f"{_R}/IDGraph5_targeted/{_P}/sample{SAMPLE_PCT}"),
+                          f"{_R}/IDGraph5_targeted/{_P}/sample{SAMPLE_PCT}", None),
     "IDGraph5_targeted_giant": (f"{_R}/IDGraph5_targeted_giant/cc_output/result",
-                                f"{_R}/IDGraph5_targeted_giant/{_P}/sample{SAMPLE_PCT}"),
+                                f"{_R}/IDGraph5_targeted_giant/{_P}/sample{SAMPLE_PCT}", None),
+    # The tiered sample build and the two graphs it is compared with, all on its nodes (pairs written by the build,
+    # sections 7 and 7b; SAMPLE_PCT = 100).
+    "IDGraph5_tiered_sample15g": (f"{_TS}/runs/{TIERED_RUN}/cc_output/result",
+                                  f"{_TS}/runs/{TIERED_RUN}/{_P}/sample{SAMPLE_PCT}", f"{_TS}/build_output/scope_nodes"),
+    "IDGraph5_on_sample15g": (f"{_R}/IDGraph5/cc_output/result",
+                              f"{_TS}/compare/IDGraph5/{_P}/sample{SAMPLE_PCT}", f"{_TS}/build_output/scope_nodes"),
+    "IDGraph5_targeted_giant_on_sample15g": (f"{_R}/IDGraph5_targeted_giant/cc_output/result",
+                                             f"{_TS}/compare/IDGraph5_targeted_giant/{_P}/sample{SAMPLE_PCT}",
+                                             f"{_TS}/build_output/scope_nodes"),
 }
-NODES_PATH, _links_root = GRAPHS[GRAPH_NAME]
+NODES_PATH, _links_root, SCOPE_NODES_PATH = GRAPHS[GRAPH_NAME]
 LINK_PATHS = {s: f"{_links_root}/pairs_{s}" for s in ["id5", "liid", "tapad"]}
 AFFINITY_RDATE = "20261008"
 # Working copy of the 20261008 crosswalk -- use this for now.
@@ -113,7 +133,9 @@ CW_TYPE_MAP = [
 ]
 # One label per node, shared by every graph.
 AFS_LABELS_PATH = f"s3://data-science-research/ravi/IDGraph_eval/afs_labels_{AFFINITY_RDATE}"
-OUT_PATH = f"s3://data-science-research/ravi/IDGraph_eval/{GRAPH_NAME}/sample{SAMPLE_PCT}{'_kb' if KEY_BAND else ''}"
+# A tiered run gets its own folder per RUN_TAG.
+_out_name = f"{GRAPH_NAME}/{TIERED_RUN}" if GRAPH_NAME.startswith("IDGraph5_tiered") else GRAPH_NAME
+OUT_PATH = f"s3://data-science-research/ravi/IDGraph_eval/{_out_name}/sample{SAMPLE_PCT}{'_kb' if KEY_BAND else ''}"
 
 TYPE_SHORT = {"HEM_MD5": "HEM", "HARDWARE_IDFA": "IDFA", "HARDWARE_ANDROID_AD_ID": "AAID"}
 GIANT_MIN_SIZE = 100_001
@@ -126,10 +148,13 @@ LR_REG_PARAM = 0.001
 STATES = ["exact", "fragmented", "mixed", "both"]
 STATE_COLORS = ["#590094", "#B48FD9", "#F2A65A", "#C2410C"]
 
-_inputs = [NODES_PATH] + list(LINK_PATHS.values()) + [AFFINITY_CROSSWALK_PATH] + ([MODEL_PATH] if MODEL_PATH else [])
+_inputs = ([NODES_PATH] + list(LINK_PATHS.values()) + [AFFINITY_CROSSWALK_PATH] + ([MODEL_PATH] if MODEL_PATH else [])
+           + ([SCOPE_NODES_PATH] if SCOPE_NODES_PATH else []))
 _missing = [p for p in _inputs if not _path_exists(p)]
 assert not _missing, f"missing inputs: {_missing}"
-print(f"graph evaluation of {GRAPH_NAME}: {SAMPLE_PCT}% of components, sources {list(LINK_PATHS)} -> {OUT_PATH}")
+assert not SCOPE_NODES_PATH or SAMPLE_PCT == 100, "a scoped graph's pairs cover every component: SAMPLE_PCT = 100"
+print(f"graph evaluation of {GRAPH_NAME}: {SAMPLE_PCT}% of components, sources {list(LINK_PATHS)}"
+      f"{', on the nodes of ' + SCOPE_NODES_PATH if SCOPE_NODES_PATH else ''} -> {OUT_PATH}")
 
 # COMMAND ----------
 
@@ -164,6 +189,14 @@ def _in_sample(col):
     if SAMPLE_PCT >= 100:
         return F.lit(True)
     return F.pmod(F.xxhash64(F.lit("sample"), F.col(col)), F.lit(100)) < F.lit(SAMPLE_PCT)
+
+
+def _reuse_or(path, build):
+    # Steps were split to one shuffle each (2026-12-30). A table an earlier run saved at `path` is read as is, so
+    # existing graphs don't recompute; otherwise the split steps build and save it.
+    if check_if_dataframe_exists(path, spark, write_format="parquet"):
+        return _read(path)
+    return build()
 
 
 _half = F.when(F.pmod(F.xxhash64(F.concat(F.lit(SPLIT_SALT), F.col("component"))), F.lit(2)) == 0, "fit").otherwise("eval")
@@ -204,7 +237,15 @@ def person_spread_fn(labels_df, spark=None, write_path=None):
     return labels_df.groupBy("afs_id").agg(F.countDistinct("component").alias("n_spread"))
 
 
+@stage_dataframe(write_format="parquet")
+def scoped_nodes_fn(nodes_df, scope_df, spark=None, write_path=None):
+    # Whole components (the scope is whole IDGraph5 components), so component_size is unchanged.
+    return nodes_df.join(scope_df.select("node_id"), on="node_id")
+
+
 nodes = spark.read.format("delta").load(NODES_PATH).select(F.col("id").alias("node_id"), "component", "component_size")
+if SCOPE_NODES_PATH:
+    nodes = scoped_nodes_fn(nodes, _read(SCOPE_NODES_PATH), spark=spark, write_path=f"{OUT_PATH}/scoped_nodes")
 afs_labels = afs_labels_fn(spark.read.parquet(AFFINITY_CROSSWALK_PATH), spark=spark, write_path=AFS_LABELS_PATH)
 node_labels = node_labels_fn(nodes, afs_labels, spark=spark, write_path=f"{OUT_PATH}/node_labels")
 person_spread = person_spread_fn(node_labels, spark=spark, write_path=f"{OUT_PATH}/person_spread")
@@ -226,11 +267,17 @@ def sample_nodes_fn(nodes_df, spark=None, write_path=None):
 
 
 @stage_dataframe(write_format="parquet")
-def comp_labels_fn(sample_df, labels_df, spread_df, spark=None, write_path=None):
-    lab = (
-        sample_df.select("node_id").join(labels_df.select("node_id", "component", "afs_id"), on="node_id")
-        .join(spread_df, on="afs_id")
-    )
+def sample_labels_fn(sample_df, labels_df, spark=None, write_path=None):
+    return sample_df.select("node_id").join(labels_df.select("node_id", "component", "afs_id"), on="node_id")
+
+
+@stage_dataframe(write_format="parquet")
+def sample_labels_spread_fn(sample_labels_df, spread_df, spark=None, write_path=None):
+    return sample_labels_df.join(spread_df, on="afs_id")
+
+
+@stage_dataframe(write_format="parquet")
+def comp_labels_fn(lab, spark=None, write_path=None):
     return lab.groupBy("component").agg(
         F.count("*").alias("n_single"),
         F.countDistinct("afs_id").alias("n_afs"),
@@ -239,7 +286,10 @@ def comp_labels_fn(sample_df, labels_df, spread_df, spark=None, write_path=None)
 
 
 sample_nodes = sample_nodes_fn(nodes, spark=spark, write_path=f"{OUT_PATH}/sample_nodes")
-comp_labels = comp_labels_fn(sample_nodes, node_labels, person_spread, spark=spark, write_path=f"{OUT_PATH}/comp_labels")
+comp_labels = _reuse_or(f"{OUT_PATH}/comp_labels", lambda: comp_labels_fn(
+    sample_labels_spread_fn(sample_labels_fn(sample_nodes, node_labels, spark=spark, write_path=f"{OUT_PATH}/sample_labels"),
+                            person_spread, spark=spark, write_path=f"{OUT_PATH}/sample_labels_spread"),
+    spark=spark, write_path=f"{OUT_PATH}/comp_labels"))
 
 # COMMAND ----------
 
@@ -251,20 +301,29 @@ comp_labels = comp_labels_fn(sample_nodes, node_labels, person_spread, spark=spa
 
 
 @stage_dataframe(write_format="parquet")
-def links_fn(parts, sample_df, spark=None, write_path=None):
+def pairs_fn(parts, spark=None, write_path=None):
+    # Each pair once, with every source that gave it and its smallest key.
     unioned = None
     for src, p in parts.items():
         ks = F.col("key_size") if KEY_BAND else F.lit(None).cast("long")
         p = p.select(F.least("node_a", "node_b").alias("node_a"), F.greatest("node_a", "node_b").alias("node_b"),
                      F.lit(src).alias("source"), ks.alias("key_size"))
         unioned = p if unioned is None else unioned.unionByName(p)
-    pairs = unioned.groupBy("node_a", "node_b").agg(F.array_sort(F.collect_set("source")).alias("sources"),
-                                                    F.min("key_size").alias("key_size"))
-    na = sample_df.select(F.col("node_id").alias("node_a"), "component")
+    return unioned.groupBy("node_a", "node_b").agg(F.array_sort(F.collect_set("source")).alias("sources"),
+                                                   F.min("key_size").alias("key_size"))
+
+
+@stage_dataframe(write_format="parquet")
+def pairs_a_fn(pairs_df, sample_df, spark=None, write_path=None):
+    return pairs_df.join(sample_df.select(F.col("node_id").alias("node_a"), "component"), on="node_a")
+
+
+@stage_dataframe(write_format="parquet")
+def links_fn(pairs_a_df, sample_df, spark=None, write_path=None):
     nb = sample_df.select(F.col("node_id").alias("node_b"), F.col("component").alias("component_b"))
     type_pair = F.concat_ws("-", F.array_sort(F.array(_short_type("node_a"), _short_type("node_b"))))
     return (
-        pairs.join(na, on="node_a").join(nb, on="node_b").filter(F.col("component") == F.col("component_b"))
+        pairs_a_df.join(nb, on="node_b").filter(F.col("component") == F.col("component_b"))
         .select("component", "node_a", "node_b", "sources",
                 F.concat_ws(" ", F.lit("link"), F.concat_ws("+", "sources"), type_pair,
                             _key_band("key_size") if KEY_BAND else F.lit(None)).alias("cls"))
@@ -272,32 +331,75 @@ def links_fn(parts, sample_df, spark=None, write_path=None):
 
 
 @stage_dataframe(write_format="parquet")
-def comp_tokens_fn(sample_df, links_df, labels_df, spark=None, write_path=None):
+def node_src_fn(links_df, spark=None, write_path=None):
+    # Per linked node: the sources of its links.
     ends = links_df.select(F.explode(F.array("node_a", "node_b")).alias("node_id"), "sources")
-    node_src = ends.select("node_id", F.explode("sources").alias("source")).groupBy("node_id").agg(
+    return ends.select("node_id", F.explode("sources").alias("source")).groupBy("node_id").agg(
         F.concat_ws("+", F.array_sort(F.collect_set("source"))).alias("src"))
-    node_tok = (
-        sample_df.join(node_src, on="node_id", how="left")
-        .select("component", F.concat(F.lit("node "), F.coalesce("src", F.lit("")), F.lit(":"),
-                                      _short_type("node_id")).alias("token"))
-    )
-    toks = node_tok.unionByName(links_df.select("component", F.col("cls").alias("token")))
-    per = toks.groupBy("component", "token").agg(F.count("*").alias("n")).groupBy("component").agg(
-        F.map_from_entries(F.collect_list(F.struct("token", "n"))).alias("tokens"))
-    comps = sample_df.groupBy("component", "half").agg(F.count("*").alias("size"))
-    return (
-        comps.join(per, on="component", how="left").join(labels_df, on="component", how="left")
-        .fillna(0, subset=["n_single", "n_afs", "incomplete"])
-    )
 
 
-links = links_fn({s: _read(p) for s, p in LINK_PATHS.items()}, sample_nodes, spark=spark, write_path=f"{OUT_PATH}/links")
-comp_tokens = comp_tokens_fn(sample_nodes, links, comp_labels, spark=spark, write_path=f"{OUT_PATH}/comp_tokens")
+@stage_dataframe(write_format="parquet")
+def node_tok_fn(sample_df, node_src_df, spark=None, write_path=None):
+    return sample_df.join(node_src_df, on="node_id", how="left").select(
+        "component", F.concat(F.lit("node "), F.coalesce("src", F.lit("")), F.lit(":"), _short_type("node_id")).alias("token"))
 
-_sizes = comp_tokens.groupBy("half").agg(F.count("*").alias("n")).toPandas().set_index("half")["n"]
+
+@stage_dataframe(write_format="parquet")
+def tok_counts_fn(node_tok_df, links_df, spark=None, write_path=None):
+    toks = node_tok_df.unionByName(links_df.select("component", F.col("cls").alias("token")))
+    return toks.groupBy("component", "token").agg(F.count("*").alias("n"))
+
+
+@stage_dataframe(write_format="parquet")
+def comp_tok_fn(tok_counts_df, spark=None, write_path=None):
+    return tok_counts_df.groupBy("component").agg(F.map_from_entries(F.collect_list(F.struct("token", "n"))).alias("tokens"))
+
+
+@stage_dataframe(write_format="parquet")
+def comp_sizes_fn(sample_df, spark=None, write_path=None):
+    return sample_df.groupBy("component", "half").agg(F.count("*").alias("size"))
+
+
+@stage_dataframe(write_format="parquet")
+def comp_sizes_tok_fn(comps_df, comp_tok_df, spark=None, write_path=None):
+    return comps_df.join(comp_tok_df, on="component", how="left")
+
+
+@stage_dataframe(write_format="parquet")
+def comp_tokens_fn(comps_tok_df, labels_df, spark=None, write_path=None):
+    return comps_tok_df.join(labels_df, on="component", how="left").fillna(0, subset=["n_single", "n_afs", "incomplete"])
+
+
+@stage_dataframe(write_format="parquet")
+def half_counts_fn(comp_tokens_df, spark=None, write_path=None):
+    return comp_tokens_df.groupBy("half").agg(F.count("*").alias("n"))
+
+
+def _build_links():
+    pairs = pairs_fn({s: _read(p) for s, p in LINK_PATHS.items()}, spark=spark, write_path=f"{OUT_PATH}/pairs")
+    pa = pairs_a_fn(pairs, sample_nodes, spark=spark, write_path=f"{OUT_PATH}/pairs_a")
+    return links_fn(pa, sample_nodes, spark=spark, write_path=f"{OUT_PATH}/links")
+
+
+def _build_comp_tokens():
+    ns = node_src_fn(links, spark=spark, write_path=f"{OUT_PATH}/node_src")
+    nt = node_tok_fn(sample_nodes, ns, spark=spark, write_path=f"{OUT_PATH}/node_tok")
+    tc = tok_counts_fn(nt, links, spark=spark, write_path=f"{OUT_PATH}/tok_counts")
+    ct = comp_tok_fn(tc, spark=spark, write_path=f"{OUT_PATH}/comp_tok")
+    cs = comp_sizes_fn(sample_nodes, spark=spark, write_path=f"{OUT_PATH}/comp_sizes")
+    cst = comp_sizes_tok_fn(cs, ct, spark=spark, write_path=f"{OUT_PATH}/comp_sizes_tok")
+    return comp_tokens_fn(cst, comp_labels, spark=spark, write_path=f"{OUT_PATH}/comp_tokens")
+
+
+links = _reuse_or(f"{OUT_PATH}/links", _build_links)
+comp_tokens = _reuse_or(f"{OUT_PATH}/comp_tokens", _build_comp_tokens)
+
+_sizes = half_counts_fn(comp_tokens, spark=spark, write_path=f"{OUT_PATH}/half_counts").toPandas().set_index("half")["n"]
 FULL_X = _sizes.sum() / _sizes["eval"] * 100 / SAMPLE_PCT
+_SCALE = "whole scope" if SCOPE_NODES_PATH else "full graph"
 print(f"components: fit {_sizes['fit']:,}, eval {_sizes['eval']:,}; "
-      f"full-graph scale: eval half x {FULL_X:.3f} (both halves, then / {SAMPLE_PCT}% sample)")
+      f"{'whole-scope' if SCOPE_NODES_PATH else 'full-graph'} scale: eval half x {FULL_X:.3f} (both halves, then / "
+      f"{SAMPLE_PCT}% sample)")
 
 # COMMAND ----------
 
@@ -308,6 +410,14 @@ print(f"components: fit {_sizes['fit']:,}, eval {_sizes['eval']:,}; "
 # COMMAND ----------
 
 STATES_PATH = MODEL_PATH or f"{OUT_PATH}/states_model"
+
+
+@stage_dataframe(write_format="parquet")
+def fit_token_counts_fn(fit_df, spark=None, write_path=None):
+    # Fit-half judged components holding each token.
+    return fit_df.select(F.explode(F.map_keys("tokens")).alias("token")).groupBy("token").count()
+
+
 _judged = F.col("n_single") >= 2
 
 if _path_exists(STATES_PATH):
@@ -315,10 +425,8 @@ if _path_exists(STATES_PATH):
     vocab = spark.read.parquet(f"{STATES_PATH}_vocab").orderBy("i").toPandas()["token"].tolist()
 else:
     _fit = comp_tokens.filter((F.col("half") == "fit") & _judged)
-    vocab = sorted(
-        _fit.select(F.explode(F.map_keys("tokens")).alias("token")).groupBy("token").count()
-        .filter(F.col("count") >= MIN_TOKEN_COMPONENTS).toPandas()["token"]
-    )
+    vocab = sorted(fit_token_counts_fn(_fit, spark=spark, write_path=f"{STATES_PATH}_token_counts").filter(
+        F.col("count") >= MIN_TOKEN_COMPONENTS).toPandas()["token"])
     spark.createDataFrame(pd.DataFrame({"i": range(len(vocab)), "token": vocab})).write.mode("overwrite").parquet(
         f"{STATES_PATH}_vocab")
 print(f"states model ({STATES_PATH}): {len(vocab)} tokens + log2 size")
@@ -393,14 +501,27 @@ _prob = vector_to_array("st_prob")
 _implied = states_model.transform(_features(_synth)).select(
     "token", (100 * (_prob[0] + _prob[1])).alias("implied_one_person_pct")).toPandas()
 
-_lab = node_labels.select("node_id", "afs_id")
-_observed = (
-    links.join(_lab.select(F.col("node_id").alias("node_a"), F.col("afs_id").alias("afs_a")), on="node_a")
-    .join(_lab.select(F.col("node_id").alias("node_b"), F.col("afs_id").alias("afs_b")), on="node_b")
-    .groupBy(F.col("cls").alias("token")).agg(
+@stage_dataframe(write_format="parquet")
+def obs_a_fn(links_df, labels_df, spark=None, write_path=None):
+    return links_df.select("node_a", "node_b", "cls").join(
+        labels_df.select(F.col("node_id").alias("node_a"), F.col("afs_id").alias("afs_a")), on="node_a")
+
+
+@stage_dataframe(write_format="parquet")
+def obs_b_fn(obs_a_df, labels_df, spark=None, write_path=None):
+    return obs_a_df.join(labels_df.select(F.col("node_id").alias("node_b"), F.col("afs_id").alias("afs_b")), on="node_b")
+
+
+@stage_dataframe(write_format="parquet")
+def observed_fn(obs_b_df, spark=None, write_path=None):
+    return obs_b_df.groupBy(F.col("cls").alias("token")).agg(
         F.count("*").alias("labelled_pairs"),
         (100 * F.avg((F.col("afs_a") == F.col("afs_b")).cast("double"))).alias("observed_same_pct"))
-).toPandas()
+
+
+_observed = _reuse_or(f"{OUT_PATH}/observed_rates", lambda: observed_fn(
+    obs_b_fn(obs_a_fn(links, node_labels, spark=spark, write_path=f"{OUT_PATH}/obs_a"), node_labels, spark=spark,
+             write_path=f"{OUT_PATH}/obs_b"), spark=spark, write_path=f"{OUT_PATH}/observed_rates")).toPandas()
 token_weights = token_weights.merge(_implied, on="token", how="left").merge(_observed, on="token", how="left")
 token_weights = token_weights.sort_values("importance", ascending=False)
 print(f"=== {GRAPH_NAME} model ({STATES_PATH}): weights per state, importance, link tokens as same-person rates ===")
@@ -425,26 +546,32 @@ _g = _ev.agg(
 states_check = pd.DataFrame([{"state": k, "predicted_pct": 100 * _g[f"jexp_{k}"] / _g["n_judged"],
                               "actual_pct": 100 * _g[f"jact_{k}"] / _g["n_judged"]} for k in STATES])
 print(f"=== {GRAPH_NAME}: check on judged components (2+ labelled; {int(_g['n_judged']):,} in eval half, "
-      f"{_g['n_judged'] * FULL_X / 1e6:.2f}M full graph): predicted vs actual, % of judged ===")
+      f"{_g['n_judged'] * FULL_X / 1e6:.2f}M {_SCALE}): predicted vs actual, % of judged ===")
 print(states_check.round(1).to_string(index=False))
 print()
 
 states_full = pd.DataFrame([{"state": k, "exp_M": _g[f"exp_{k}"] * FULL_X / 1e6,
                              "exp_pct": 100 * _g[f"exp_{k}"] / _g["n_comps"]} for k in STATES]
                            + [{"state": "all", "exp_M": _g["n_comps"] * FULL_X / 1e6, "exp_pct": 100.0}])
-print(f"=== {GRAPH_NAME}: every multi-node component, expected count per state, FULL-GRAPH millions and % ===")
+print(f"=== {GRAPH_NAME}: every multi-node component, expected count per state, {_SCALE.upper()} millions and % ===")
 print(states_full.round(1).to_string(index=False))
 print()
 
-_band = F.least(F.floor(F.col("p_c") * 20), F.lit(19)) / 20
-_rows = []
-for _i, _k in enumerate(STATES):
-    _cb = (_ev.filter(_judged).withColumn("p_c", F.col(f"p_{_k}")).groupBy(_band.alias("band"))
-           .agg(F.count("*").alias("n"), F.avg("p_c").alias("predicted"),
-                F.avg((F.col("state") == _i).cast("double")).alias("actual")).toPandas().sort_values("band"))
-    _rows += [{"state": _k, "p_band": f"{b:.2f}-{b + 0.05:.2f}", "n": int(n), "predicted": pr, "actual": ac}
-              for b, n, pr, ac in zip(_cb["band"], _cb["n"], _cb["predicted"], _cb["actual"])]
-states_cal = pd.DataFrame(_rows)
+@stage_dataframe(write_format="parquet")
+def calibration_fn(ev_df, spark=None, write_path=None):
+    # Judged eval components, one row per state: its P band (width 0.05), mean P, and how often it is that state.
+    per_state = ev_df.filter(_judged).select("state", F.explode(F.array(*[
+        F.struct(F.lit(i).alias("si"), F.col(f"p_{k}").alias("p_c")) for i, k in enumerate(STATES)])).alias("x"))
+    band = F.least(F.floor(F.col("x.p_c") * 20), F.lit(19)) / 20
+    return per_state.groupBy(F.col("x.si").alias("si"), band.alias("band")).agg(
+        F.count("*").alias("n"), F.avg("x.p_c").alias("predicted"),
+        F.avg((F.col("state") == F.col("x.si")).cast("double")).alias("actual"))
+
+
+_cb = calibration_fn(_ev, spark=spark, write_path=f"{OUT_PATH}/calibration").toPandas().sort_values(["si", "band"])
+states_cal = pd.DataFrame([{"state": STATES[int(si)], "p_band": f"{b:.2f}-{b + 0.05:.2f}", "n": int(n), "predicted": pr,
+                            "actual": ac} for si, b, n, pr, ac in zip(_cb["si"], _cb["band"], _cb["n"], _cb["predicted"],
+                                                                      _cb["actual"])])
 print(f"=== {GRAPH_NAME}: calibration on judged components, by predicted band ===")
 print(states_cal.round(3).to_string(index=False))
 print()
@@ -480,13 +607,18 @@ print(states_auc.pivot(index="target", columns="size", values="auc")[[b for b, _
 print()
 
 # Links as provided (each pair once, with all its sources), sampled components scaled by the sample only.
-links_by_class = links.groupBy("cls").agg(F.count("*").alias("n")).toPandas()
+@stage_dataframe(write_format="parquet")
+def links_by_class_fn(links_df, spark=None, write_path=None):
+    return links_df.groupBy("cls").agg(F.count("*").alias("n"))
+
+
+links_by_class = links_by_class_fn(links, spark=spark, write_path=f"{OUT_PATH}/links_by_class").toPandas()
 links_by_class = links_by_class.assign(
     links_M=links_by_class["n"] * 100 / SAMPLE_PCT / 1e6,
     pct=100 * links_by_class["n"] / links_by_class["n"].sum(),
     cls=links_by_class["cls"].str.replace("link ", "", n=1),
-).drop(columns="n").sort_values("links_M", ascending=False)
-print(f"=== {GRAPH_NAME}: links by source x type pair, FULL-GRAPH millions and % of links ===")
+).drop(columns="n").sort_values(["links_M", "cls"], ascending=[False, True])
+print(f"=== {GRAPH_NAME}: links by source x type pair, {_SCALE.upper()} millions and % of links ===")
 print(links_by_class.round(2).to_string(index=False))
 
 # COMMAND ----------
@@ -499,7 +631,7 @@ for _k, _c in zip(STATES, STATE_COLORS):
     if _v > 0.04 * states_full.set_index("state").loc["all", "exp_M"]:
         _ax.text(_left + _v / 2, 0, f"{_v:.1f}", ha="center", va="center", color="white", fontsize=9)
     _left += _v
-_ax.set_xlabel("expected components (M, full graph est.)")
+_ax.set_xlabel(f"expected components (M, {_SCALE} est.)")
 _ax.set_title(f"{GRAPH_NAME}: what the graph is made of", pad=30)
 _ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(0.5, 1.45), frameon=False)
 for _s in ("top", "right"):

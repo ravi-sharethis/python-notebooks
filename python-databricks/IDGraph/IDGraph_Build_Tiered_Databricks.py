@@ -141,8 +141,9 @@ SOURCE_RESULT_PATH = f"{SOURCE_ROOT}/cc_output/result"  # delta: id, type, compo
 SHARED_BUILD_PATH = "s3://data-science-research/ravi/IDGraph5_targeted/build_output"
 # Class rates: IDGraph_Edge_Labels run on IDGraph5's build_output (tune split, crosswalk 20261008).
 EDGE_LABELS_PATH = f"{SOURCE_ROOT}/edge_labels"
-# The graph to compare with in section 6.
+# The graph to compare with in section 6, and its kept memberships (IDGraph_Build_Targeted, SCOPE "giant").
 BASELINE_RESULT_PATH = "s3://data-science-research/ravi/IDGraph5_targeted_giant/cc_output/result"
+BASELINE_VIA_KEYS_PATH = "s3://data-science-research/ravi/IDGraph5_targeted_giant/build_output/via_keys"
 
 # "sample" = IDGraph5 components picked by the graph eval's hash (SAMPLE_PCT) plus, if INCLUDE_GIANT, the giant (the
 # hard case the tiers must handle); "all" = the whole graph. IDGraph5's components are closed under every link this
@@ -196,7 +197,8 @@ RESULT_PATH = f"{RUN_PATH}/cc_output/result"
 # Eval pairs: the graph eval samples components with this pct. A sample build is already a sample: write all.
 EVAL_SAMPLE_PCT = 100 if SCOPE == "sample" else 15
 
-_inputs = [SOURCE_RESULT_PATH, BASELINE_RESULT_PATH, f"{EDGE_LABELS_PATH}/agreement_by_via_type_pair_size",
+_inputs = [SOURCE_RESULT_PATH, BASELINE_RESULT_PATH, BASELINE_VIA_KEYS_PATH,
+           f"{EDGE_LABELS_PATH}/agreement_by_via_type_pair_size",
            f"{EDGE_LABELS_PATH}/agreement_by_corroboration"] + [
     f"{SOURCE_BUILD_PATH}/{v}_{t}" for v, _ in VIA_KEY_COLS for t in ("filtered_base", "fanout")]
 _missing = [p for p in _inputs if not _path_exists(p)]
@@ -889,6 +891,37 @@ for _v, _p in eval_pairs.items():
 
 # COMMAND ----------
 
+# MAGIC %md ## 7b. Links of IDGraph5 and IDGraph5_targeted_giant on the same nodes (sample builds only)
+# MAGIC So the graph eval can judge all three graphs on exactly this build's nodes (its GRAPHS entries ending in
+# MAGIC `_on_<scope>`). Each graph's own links: IDGraph5 = every membership, targeted_giant = the memberships its rules
+# MAGIC kept; pairs inside each graph's own components, every component (sample pct 100), as in section 7. They depend
+# MAGIC on the scope only, not on the run, so they live under `GRAPH_ROOT/compare/<graph>/`.
+
+# COMMAND ----------
+
+
+@stage_dataframe(write_format="parquet")
+def baseline_memb_fn(via_keys_df, scope_df, spark=None, write_path=None):
+    return via_keys_df.select("node_id", F.col("via_type").alias("source"), F.col("via_key").alias("key")).join(
+        scope_df.select("node_id"), on="node_id")
+
+
+if SCOPE == "sample":
+    _bases = {"IDGraph5": (memberships, source_result),
+              "IDGraph5_targeted_giant": (baseline_memb_fn(_read(BASELINE_VIA_KEYS_PATH), scope_nodes, spark=spark,
+                                                           write_path=f"{GRAPH_ROOT}/compare/IDGraph5_targeted_giant/memberships"),
+                                          spark.read.format("delta").load(BASELINE_RESULT_PATH))}
+    for _g, (_m, _r) in _bases.items():
+        _br = f"{GRAPH_ROOT}/compare/{_g}/eval_pairs_kb/sample{EVAL_SAMPLE_PCT}"
+        _bm = eval_members_fn(eval_comp_fn(_m, _r, spark=spark, write_path=f"{_br}/comp"), key_sizes, spark=spark,
+                              write_path=f"{_br}/members")
+        for _v, _ in VIA_KEY_COLS:
+            _bp = eval_pairs_fn(eval_pairs_raw_fn(_bm, _v, spark=spark, write_path=f"{_br}/pairs_raw_{_v}"),
+                                spark=spark, write_path=f"{_br}/pairs_{_v}")
+            print(f"{_g} on this scope, {_v}: {_bp.count():,} pairs -> {_br}/pairs_{_v}")
+
+# COMMAND ----------
+
 # MAGIC %md ## Full tables as CSV
 
 # COMMAND ----------
@@ -901,7 +934,7 @@ for _name, _df in [("class_rates", class_rates), ("pass_log", pass_log), ("tier_
 # COMMAND ----------
 
 # MAGIC %md ## Next: graph eval
-# MAGIC Judge the result with `IDGraph_Graph_Eval_Databricks.py`: GRAPH_NAME = this run, result `RESULT_PATH`, pairs under
-# MAGIC `eval_pairs_kb/sample<EVAL_SAMPLE_PCT>`, MODEL_PATH = the IDGraph5 states model (comparison only, never in the
-# MAGIC build). For a sample build, compare against IDGraph5_targeted_giant on the same nodes (section 6) -- the eval's
-# MAGIC GRAPHS config needs that restricted baseline added. Per-tier components are in `tier_<t>/node_comp`.
+# MAGIC Judge the result with `IDGraph_Graph_Eval_Databricks.py`, MODEL_PATH = the IDGraph5 states model (comparison
+# MAGIC only, never in the build). A sample build: SAMPLE_PCT = 100 and three runs on the same nodes, GRAPH_NAME =
+# MAGIC `IDGraph5_tiered_sample15g` (widget TIERED_RUN = this RUN_TAG), `IDGraph5_on_sample15g` and
+# MAGIC `IDGraph5_targeted_giant_on_sample15g`. Per-tier components are in `tier_<t>/node_comp`.
