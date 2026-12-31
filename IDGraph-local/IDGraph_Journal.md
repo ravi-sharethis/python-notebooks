@@ -1608,7 +1608,26 @@ A worker's graph (`s3://sharethis-identity-resolution/graph-data/prod-v2/pdx-ids
   - Cause: their components are held together by nodes and links we don't have. On average 2.7% of a component's nodes are in ours; only 0.18M of 46M components are fully mapped.
   - The fully mapped ones (315 judged) are off too: mixed 3.4% predicted vs 32.4% actual.
 - **Not run vs IDGraph5_targeted:** it wouldn't change the read.
-- **Deck:** slide 13, "A graph built elsewhere".
+- **Deck:** slide 13 (now 14), "A graph built elsewhere".
+
+**Second run: pdx_id_state vs IDGraph5_targeted_giant (run 2026-12-30).** Their later table (`.../pdx-ids/pdx-id-state/merged/`, Delta, component = `pdx_id`); dedup and one-shuffle staging (2299d9e, 070f28d) let it finish. Read: this one does break the giant, but by Affinity labels it groups people far worse than ours: its components are big and almost all hold 2+ persons. Ours keeps more nodes alone (fragmentation stays our main failure), but what it puts together is mostly right.
+
+- **Their graph:** 18.06B nodes (without sha1 / sha256), 18.25B rows, no super nodes flagged, lone nodes listed, no node in 2+ components. **Largest component 35,416 nodes: no giant.** Types: ST 11.34B, ID5_UID 3.88B, AAID 1.12B, IDFA 0.97B, HEM 0.51B, TTD 0.25B (hashed differently, never matches).
+- **Their nodes found in ours:** HEM 46.7%, IDFA 15.6%, AAID 12.0%, ID5_UID 3.8%, ST 0.5%, TTD 0%. They have more labelled HEMs than we do (100.8M vs 68.1M) and fewer labelled IDFA / AAID (13.8M / 12.9M vs 22.8M / 17.1M).
+- **Shared labelled nodes:** 71.5M nodes of 34.3M persons. Lone: theirs 37.1%, ours 56.0%. Neither has a giant.
+
+| on shared labelled nodes | theirs (pdx_id_state) | ours (giant only) |
+|---|---|---|
+| judged components | 5.59M (80% of them 20+ nodes) | 5.80M (37% 20+) |
+| exact / fragmented / mixed / both | 1.3 / 4.4 / 3.4 / 90.8% | 13.5 / 26.0 / 6.8 / 53.7% |
+| pair precision (together -> same person) | 1.0% (2.4M of 245.6M pairs) | 41.2% (4.6M of 11.1M) |
+| pair recall (same person -> together, of 86.6M pairs) | 2.7% | 5.3% |
+
+- **By size:** ours has more exact in every band: 2 nodes 25.1 vs 22.8%, 3-4 22.3 vs 13.6%, 5-9 18.2 vs 4.8%, 10-19 14.2 vs 3.9%, 20+ 8.1 vs 0.5%. Their 2-node components are more often fragmented (55.7 vs 41.1%).
+- **Agreement (no labels, components with 2+ nodes in both graphs):** 92% of their components span 2+ of ours, 33% span 5+; 91% of ours span 2+ of theirs, 15% span 5+. Their together-pairs: 43.4B, of which 0.3% are together in ours; 15.4% of our 0.74B together-pairs are together in theirs.
+- **States model on their graph: still doesn't transfer.** Partly mapped (on average 1.1% of a component's nodes are in ours): exact predicted 8.4% vs actual 1.0%, both 61.5 vs 91.8%. P(exact) is 0.14-0.16 for 99.8% of components. Overall AUC 0.83 comes from size: within size bands it is 0.47-0.57 (ours 0.55-0.69). Only 6,775 judged components are fully mapped, and those are off too (both 37.2 predicted vs 51.8 actual). Don't quote its expected counts (3.15B multi-node components, 15.6% exact).
+- **What it means:** breaking the giant isn't enough; their components mix persons (90.8% "both"). Our tiered build should keep precision while lowering our 56% lone.
+- **Deck:** slide 14 rewritten around this run; the first run (pdx-ids 20261009, with a 168.5M giant) is kept as a note.
 
 ## 21. Next idea: a tiered build that combines link weights and the giant rules (discussed 2026-12-30, not built)
 
