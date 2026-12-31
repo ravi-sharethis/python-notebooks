@@ -513,7 +513,10 @@ _implied = states_model.transform(_features(_synth)).select(
 
 @stage_dataframe(write_format="parquet")
 def obs_a_fn(links_df, labels_df, spark=None, write_path=None):
-    return links_df.select("node_a", "node_b", "cls").join(
+    # Only crosswalk types can carry a label: drop other links before the join (same result, far fewer rows).
+    lt = [t for t, _, _ in CW_TYPE_MAP]
+    both = F.substring_index("node_a", ":", 1).isin(lt) & F.substring_index("node_b", ":", 1).isin(lt)
+    return links_df.filter(both).select("node_a", "node_b", "cls").join(
         labels_df.select(F.col("node_id").alias("node_a"), F.col("afs_id").alias("afs_a")), on="node_a")
 
 
