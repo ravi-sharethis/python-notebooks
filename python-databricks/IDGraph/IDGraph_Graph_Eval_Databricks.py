@@ -107,7 +107,7 @@ GRAPHS = {
     "IDGraph5_targeted_giant": (f"{_R}/IDGraph5_targeted_giant/cc_output/result",
                                 f"{_R}/IDGraph5_targeted_giant/{_P}/sample{SAMPLE_PCT}", None),
     # The tiered sample build and the two graphs it is compared with, all on its nodes (pairs written by the build,
-    # sections 7 and 7b; SAMPLE_PCT = 100).
+    # sections 2b and 7; SAMPLE_PCT = 100).
     "IDGraph5_tiered_sample15g": (f"{_TS}/runs/{TIERED_RUN}/cc_output/result",
                                   f"{_TS}/runs/{TIERED_RUN}/{_P}/sample{SAMPLE_PCT}", f"{_TS}/build_output/scope_nodes"),
     "IDGraph5_on_sample15g": (f"{_R}/IDGraph5/cc_output/result",

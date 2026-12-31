@@ -1704,6 +1704,19 @@ Why the whole set merges: the link says all of h1..t2 are the same person, so ev
 
 **Tie counts (code 2026-12-30, not run).** IDGraph_Giant_Diagnostic section 7 ranks the nodes each rule trims (HEMs; ST; TTD in id5 keys) and, at every k in TIE_KS = 1-5, over keys with more than k such nodes: % where the k-th and (k+1)-th tie (the hash picks), % all tied, % with no clear winner, average clear winners, average nodes sent to tier 5; giant vs rest. If ties dominate at the rules' k (HEM 3, ST 1, TTD 1), the ranking needs another signal before the build.
 
+**Tie counts: result (Giant_Diagnostic section 7, run 2026-12-30).** At each rule's own k, the share of trimmed keys whose k-th and (k+1)-th nodes tie, giant / rest:
+
+| rule (k) | keys trimmed, giant / rest | tie at the cut | all nodes tied | avg nodes to tier 6 |
+|---|---|---|---|---|
+| HEM < 4 (3), tapad | 6.45M / 13.5M | 99.3 / 99.9% | 64.8 / 91.4% | 1.9 |
+| ST < 2 (1), liid | 6.58M / 3.27M | 54.9 / 72.8% | 46.0 / 68.2% | 1.6 |
+| ST < 2 (1), tapad | 1.08M / 0.86M | 61.9 / 79.8% | 59.4 / 78.9% | 1.1 |
+| TTD < 2 in id5 (1) | 9.57M / 12.2M | 46.3 / 73.3% | 32.9 / 68.8% | 1.6 |
+
+- The HEM trim is a coin toss: at k = 3 almost every trimmed key ties at the cut, and the tie is there at every k (74-100%).
+- Why: the second signal (keys in this source) is always 1 for tapad and id5 nodes (journal 18: no hubs inside id5 or tapad), so only the source count can separate nodes, and most HEMs are in one source. It separates more often in the giant than outside.
+- The hash pick stays unbiased, so the trim still caps how many HEMs a key brings early; it just can't prefer the better ones. Fix (revisit 4, to decide): a ranking signal that varies inside a key.
+
 **Ready to build? Agreed so far:** tiers 1-5 and what judges each; type groups as the unit (no pairs); candidate = distinct components a link touches; cap + floor per merge; one merge per component per pass; partial merge by the greedy; node checks with top-k rank and hash tie-break; outputs per tier. **Still missing:**
 1. **Tier 1 as a unit.** A link given by 2+ sources is not inside one key, so the type-group unit doesn't cover it. Proposed: for each node, its keys in different sources; group by (key in source 1, key in source 2): 2+ shared nodes = a tier-1 link over those nodes. No pairs.
 2. **The full class -> tier map.** Every (source, type pair) needs a tier, including classes not on slide 15 (e.g. tapad HEM-IDFA, id5 ID5_UID-TTD). Take it from the full IDGraph_Edge_Labels table; an unrated class goes to tier 4.
@@ -1821,10 +1834,10 @@ TOTAL_CAP: start 100 for every tier, sweep {50, 100, 500} on the 15% sample (IDG
 **Notebook (code 2026-12-30, toy-checked, not run).** `python-databricks/IDGraph/IDGraph_Build_Tiered_Databricks.py`. Opens with the process in plain words, the three worked examples, the tiers, where every value comes from, and the revisit list; section 1 computes the class rates from the Edge_Labels tables on S3. Every join, group-by, window and distinct is its own staged step (one shuffle each), including the summary tables. Each TOTAL_CAP / ADD_LIMIT / MAX_PASSES setting runs under its own folder `runs/<tag>`. Default scope: the 15% sample of IDGraph5 components plus the giant (`IDGraph5_tiered_sample15g`). Toy check: 500 nodes, 3 sources with two-source overlaps and an oversized key; a separate plain-Python version of the whole process gives the same component for every node and the same merges per pass, for caps 6, 12 and 30; every component stays within the cap and inside its IDGraph5 component; all four outcomes (merge, partial, refused by cap, refused by limit) occur.
 
 **Judging a sample build (code 2026-12-30, toy-checked).** The graph eval scales a 15% sample of a graph's components to the whole graph, so a build that only covers a sample can't be compared with full graphs as is. Now:
-- IDGraph_Build_Tiered section 7b writes IDGraph5's and IDGraph5_targeted_giant's links on the build's own nodes (each graph's own links, inside its own components, every component).
+- IDGraph_Build_Tiered section 2b writes IDGraph5's and IDGraph5_targeted_giant's links on the build's own nodes (each graph's own links, inside its own components, every component). It runs before the tiers (moved 2026-12-30), so those two evals can start while the tiers build.
 - IDGraph_Graph_Eval has GRAPHS entries with a node scope: `IDGraph5_tiered_sample15g` (widget TIERED_RUN = the run's tag), `IDGraph5_on_sample15g`, `IDGraph5_targeted_giant_on_sample15g`. A scoped graph is cut to the scope's nodes before labels, spread and sampling; run with SAMPLE_PCT = 100 and read the scale as "whole scope". The scope is whole IDGraph5 components and every graph only splits them, so no component is cut; a person's spread counts only inside the scope for all three.
 - Toy: three graphs judged on exactly the scope's nodes; baseline links equal a plain-Python recount; component counts match.
-- Run order: Build_Tiered (sample) -> Graph_Eval x3 with the IDGraph5 states model as MODEL_PATH.
+- Run order: Build_Tiered (sample); once its section 2b is done, Graph_Eval on the two baselines; after the build, Graph_Eval on the tiered graph; all with the IDGraph5 states model as MODEL_PATH.
 
 **Graph_Eval: one shuffle per staged step (code 2026-12-30, toy-checked).** comp_labels, links, comp_tokens and the observed link rates were each split into staged steps of one join or group-by; the calibration, link-class, fit-token and half-count tables are staged too. A table an earlier run saved (comp_labels, links, comp_tokens) is read as is (`_reuse_or`), so existing graphs don't recompute; only the observed rates (never saved before) are built once. Toy: the split version gives the same tables as the old one (labels, links, tokens, scores, checks, calibration, AUC, token weights); rerun on old outputs builds none of the split steps.
 

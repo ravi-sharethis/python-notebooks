@@ -394,6 +394,74 @@ _show(_nc.assign(failed_pct=100 * _nc["failed"] / _nc["memberships"], membership
 
 # COMMAND ----------
 
+# MAGIC %md ## 2b. Links of IDGraph5 and IDGraph5_targeted_giant on the same nodes (sample builds only)
+# MAGIC Written before the tiers so the graph eval of the two baselines (GRAPHS entries ending in `_on_<scope>`) can run
+# MAGIC while the tiers build. Each graph's own links: IDGraph5 = every membership, targeted_giant = the memberships its
+# MAGIC rules kept; per source, every pair of nodes sharing a key and in the same component of that graph (2 ..
+# MAGIC GIANT_MIN_SIZE-1 nodes, sampled by the eval's hash at EVAL_SAMPLE_PCT; a sample build writes every component),
+# MAGIC with `key_size` = the key's nodes as the source gave it (the smallest if the pair shares several keys of the
+# MAGIC source). They depend on the scope only, not on the run, so they live under `GRAPH_ROOT/compare/<graph>/`. The
+# MAGIC same helpers write this build's own pairs in section 7.
+
+# COMMAND ----------
+
+
+@stage_dataframe(write_format="parquet")
+def key_sizes_fn(parts, spark=None, write_path=None):
+    return _union(parts).groupBy("source", "key").agg(F.count("*").alias("key_size"))
+
+
+@stage_dataframe(write_format="parquet")
+def eval_comp_fn(memb_df, result_df, spark=None, write_path=None):
+    comp = result_df.filter((F.col("component_size") >= 2) & (F.col("component_size") < GIANT_MIN_SIZE) & (
+        F.pmod(F.xxhash64(F.lit("sample"), F.col("component")), F.lit(100)) < F.lit(EVAL_SAMPLE_PCT))).select(
+        F.col("id").alias("node_id"), "component")
+    return memb_df.select("source", "key", "node_id").join(comp, on="node_id")
+
+
+@stage_dataframe(write_format="parquet")
+def eval_members_fn(eval_comp_df, key_sizes_df, spark=None, write_path=None):
+    return eval_comp_df.join(key_sizes_df, on=["source", "key"])
+
+
+@stage_dataframe(write_format="parquet")
+def eval_pairs_raw_fn(members_df, via_label, spark=None, write_path=None):
+    m = members_df.filter(F.col("source") == via_label)
+    a = m.select("key", "component", "key_size", F.col("node_id").alias("node_a"))
+    b = m.select("key", "component", F.col("node_id").alias("node_b"))
+    return a.join(b, on=["key", "component"]).filter(F.col("node_a") < F.col("node_b")).select("node_a", "node_b", "key_size")
+
+
+@stage_dataframe(write_format="parquet")
+def eval_pairs_fn(raw_df, spark=None, write_path=None):
+    return raw_df.groupBy("node_a", "node_b").agg(F.min("key_size").alias("key_size"))
+
+
+key_sizes = key_sizes_fn(_parts, spark=spark, write_path=f"{SHARED_BUILD_PATH}/key_sizes")
+
+
+@stage_dataframe(write_format="parquet")
+def baseline_memb_fn(via_keys_df, scope_df, spark=None, write_path=None):
+    return via_keys_df.select("node_id", F.col("via_type").alias("source"), F.col("via_key").alias("key")).join(
+        scope_df.select("node_id"), on="node_id")
+
+
+if SCOPE == "sample":
+    _bases = {"IDGraph5": (memberships, source_result),
+              "IDGraph5_targeted_giant": (baseline_memb_fn(_read(BASELINE_VIA_KEYS_PATH), scope_nodes, spark=spark,
+                                                           write_path=f"{GRAPH_ROOT}/compare/IDGraph5_targeted_giant/memberships"),
+                                          spark.read.format("delta").load(BASELINE_RESULT_PATH))}
+    for _g, (_m, _r) in _bases.items():
+        _br = f"{GRAPH_ROOT}/compare/{_g}/eval_pairs_kb/sample{EVAL_SAMPLE_PCT}"
+        _bm = eval_members_fn(eval_comp_fn(_m, _r, spark=spark, write_path=f"{_br}/comp"), key_sizes, spark=spark,
+                              write_path=f"{_br}/members")
+        for _v, _ in VIA_KEY_COLS:
+            _bp = eval_pairs_fn(eval_pairs_raw_fn(_bm, _v, spark=spark, write_path=f"{_br}/pairs_raw_{_v}"),
+                                spark=spark, write_path=f"{_br}/pairs_{_v}")
+            print(f"{_g} on this scope, {_v}: {_bp.count():,} pairs -> {_br}/pairs_{_v}")
+
+# COMMAND ----------
+
 # MAGIC %md ## 3. Links, each placed in a tier
 # MAGIC Groups: one-source = a key's passing nodes; two-source = the nodes two keys of different sources share (2+,
 # MAGIC every node, checks ignored). Inside a group, a link = one type group alone (2+ nodes) or two type groups. Members
@@ -849,38 +917,6 @@ _show(_fs.orderBy(F.desc("component_size")).limit(10).toPandas(), "tiered: 10 la
 # COMMAND ----------
 
 
-@stage_dataframe(write_format="parquet")
-def key_sizes_fn(parts, spark=None, write_path=None):
-    return _union(parts).groupBy("source", "key").agg(F.count("*").alias("key_size"))
-
-
-@stage_dataframe(write_format="parquet")
-def eval_comp_fn(memb_df, result_df, spark=None, write_path=None):
-    comp = result_df.filter((F.col("component_size") >= 2) & (F.col("component_size") < GIANT_MIN_SIZE) & (
-        F.pmod(F.xxhash64(F.lit("sample"), F.col("component")), F.lit(100)) < F.lit(EVAL_SAMPLE_PCT))).select(
-        F.col("id").alias("node_id"), "component")
-    return memb_df.select("source", "key", "node_id").join(comp, on="node_id")
-
-
-@stage_dataframe(write_format="parquet")
-def eval_members_fn(eval_comp_df, key_sizes_df, spark=None, write_path=None):
-    return eval_comp_df.join(key_sizes_df, on=["source", "key"])
-
-
-@stage_dataframe(write_format="parquet")
-def eval_pairs_raw_fn(members_df, via_label, spark=None, write_path=None):
-    m = members_df.filter(F.col("source") == via_label)
-    a = m.select("key", "component", "key_size", F.col("node_id").alias("node_a"))
-    b = m.select("key", "component", F.col("node_id").alias("node_b"))
-    return a.join(b, on=["key", "component"]).filter(F.col("node_a") < F.col("node_b")).select("node_a", "node_b", "key_size")
-
-
-@stage_dataframe(write_format="parquet")
-def eval_pairs_fn(raw_df, spark=None, write_path=None):
-    return raw_df.groupBy("node_a", "node_b").agg(F.min("key_size").alias("key_size"))
-
-
-key_sizes = key_sizes_fn(_parts, spark=spark, write_path=f"{SHARED_BUILD_PATH}/key_sizes")
 _eval_root = f"{RUN_PATH}/eval_pairs_kb/sample{EVAL_SAMPLE_PCT}"
 _ec = eval_comp_fn(memberships, result, spark=spark, write_path=f"{_eval_root}/comp")
 _em = eval_members_fn(_ec, key_sizes, spark=spark, write_path=f"{_eval_root}/members")
@@ -888,37 +924,6 @@ eval_pairs = {v: eval_pairs_fn(eval_pairs_raw_fn(_em, v, spark=spark, write_path
                                spark=spark, write_path=f"{_eval_root}/pairs_{v}") for v, _ in VIA_KEY_COLS}
 for _v, _p in eval_pairs.items():
     print(f"{_v}: {_p.count():,} pairs -> {_eval_root}/pairs_{_v}")
-
-# COMMAND ----------
-
-# MAGIC %md ## 7b. Links of IDGraph5 and IDGraph5_targeted_giant on the same nodes (sample builds only)
-# MAGIC So the graph eval can judge all three graphs on exactly this build's nodes (its GRAPHS entries ending in
-# MAGIC `_on_<scope>`). Each graph's own links: IDGraph5 = every membership, targeted_giant = the memberships its rules
-# MAGIC kept; pairs inside each graph's own components, every component (sample pct 100), as in section 7. They depend
-# MAGIC on the scope only, not on the run, so they live under `GRAPH_ROOT/compare/<graph>/`.
-
-# COMMAND ----------
-
-
-@stage_dataframe(write_format="parquet")
-def baseline_memb_fn(via_keys_df, scope_df, spark=None, write_path=None):
-    return via_keys_df.select("node_id", F.col("via_type").alias("source"), F.col("via_key").alias("key")).join(
-        scope_df.select("node_id"), on="node_id")
-
-
-if SCOPE == "sample":
-    _bases = {"IDGraph5": (memberships, source_result),
-              "IDGraph5_targeted_giant": (baseline_memb_fn(_read(BASELINE_VIA_KEYS_PATH), scope_nodes, spark=spark,
-                                                           write_path=f"{GRAPH_ROOT}/compare/IDGraph5_targeted_giant/memberships"),
-                                          spark.read.format("delta").load(BASELINE_RESULT_PATH))}
-    for _g, (_m, _r) in _bases.items():
-        _br = f"{GRAPH_ROOT}/compare/{_g}/eval_pairs_kb/sample{EVAL_SAMPLE_PCT}"
-        _bm = eval_members_fn(eval_comp_fn(_m, _r, spark=spark, write_path=f"{_br}/comp"), key_sizes, spark=spark,
-                              write_path=f"{_br}/members")
-        for _v, _ in VIA_KEY_COLS:
-            _bp = eval_pairs_fn(eval_pairs_raw_fn(_bm, _v, spark=spark, write_path=f"{_br}/pairs_raw_{_v}"),
-                                spark=spark, write_path=f"{_br}/pairs_{_v}")
-            print(f"{_g} on this scope, {_v}: {_bp.count():,} pairs -> {_br}/pairs_{_v}")
 
 # COMMAND ----------
 
