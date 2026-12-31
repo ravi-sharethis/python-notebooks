@@ -118,6 +118,9 @@ GRAPHS = {
 }
 NODES_PATH, _links_root, SCOPE_NODES_PATH = GRAPHS[GRAPH_NAME]
 LINK_PATHS = {s: f"{_links_root}/pairs_{s}" for s in ["id5", "liid", "tapad"]}
+# Scoped pairs are written by IDGraph_Build_Tiered (eval_pairs_raw_fn joins on key AND component, sampled components
+# of 2..GIANT_MIN_SIZE only), so both nodes of a pair are in one sampled component: section 3 skips the node_b join.
+PAIRS_IN_COMPONENT = bool(SCOPE_NODES_PATH)
 AFFINITY_RDATE = "20261008"
 # Working copy of the 20261008 crosswalk -- use this for now.
 AFFINITY_CROSSWALK_PATH = f"s3://data-science-research/ravi/afs_crosswalk_{AFFINITY_RDATE}"
@@ -320,22 +323,29 @@ def pairs_a_fn(pairs_df, sample_df, spark=None, write_path=None):
 
 @stage_dataframe(write_format="parquet")
 def links_fn(pairs_a_df, sample_df, spark=None, write_path=None):
-    nb = sample_df.select(F.col("node_id").alias("node_b"), F.col("component").alias("component_b"))
+    # Scoped pairs are already inside one sampled component (PAIRS_IN_COMPONENT): no join, the node_b join would drop
+    # nothing (it took 4 of section 3's 9 hours on the tiered sample).
+    if not PAIRS_IN_COMPONENT:
+        nb = sample_df.select(F.col("node_id").alias("node_b"), F.col("component").alias("component_b"))
+        pairs_a_df = pairs_a_df.join(nb, on="node_b").filter(F.col("component") == F.col("component_b"))
     type_pair = F.concat_ws("-", F.array_sort(F.array(_short_type("node_a"), _short_type("node_b"))))
-    return (
-        pairs_a_df.join(nb, on="node_b").filter(F.col("component") == F.col("component_b"))
-        .select("component", "node_a", "node_b", "sources",
-                F.concat_ws(" ", F.lit("link"), F.concat_ws("+", "sources"), type_pair,
-                            _key_band("key_size") if KEY_BAND else F.lit(None)).alias("cls"))
-    )
+    return pairs_a_df.select("component", "node_a", "node_b", "sources",
+                             F.concat_ws(" ", F.lit("link"), F.concat_ws("+", "sources"), type_pair,
+                                         _key_band("key_size") if KEY_BAND else F.lit(None)).alias("cls"))
+
+
+# A source set as bits (id5 1, liid 2, tapad 4): node_src shuffles one int per node instead of string arrays.
+_SRC_BIT = {s: 1 << i for i, s in enumerate(sorted(LINK_PATHS))}
 
 
 @stage_dataframe(write_format="parquet")
 def node_src_fn(links_df, spark=None, write_path=None):
-    # Per linked node: the sources of its links.
-    ends = links_df.select(F.explode(F.array("node_a", "node_b")).alias("node_id"), "sources")
-    return ends.select("node_id", F.explode("sources").alias("source")).groupBy("node_id").agg(
-        F.concat_ws("+", F.array_sort(F.collect_set("source"))).alias("src"))
+    # Per linked node: the sources of its links, "+"-joined in name order.
+    bits = sum(F.array_contains("sources", s).cast("int") * b for s, b in _SRC_BIT.items())
+    ends = links_df.select(F.explode(F.array("node_a", "node_b")).alias("node_id"), bits.alias("b"))
+    return ends.groupBy("node_id").agg(F.expr("bit_or(b)").alias("b")).select(
+        "node_id", F.concat_ws("+", *[F.when(F.col("b").bitwiseAND(b) > 0, F.lit(s)) for s, b in _SRC_BIT.items()])
+        .alias("src"))
 
 
 @stage_dataframe(write_format="parquet")
